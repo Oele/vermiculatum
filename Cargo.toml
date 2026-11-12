@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["examples/livekit-call"]
+exclude = ["examples/livekit-call", "examples/web-call"]
 
 [workspace.package]
 version = "0.1.0"

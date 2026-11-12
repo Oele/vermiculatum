@@ -53,6 +53,13 @@ this. `examples/livekit-call` adds the media with LiveKit's Rust SDK: it gets
 into the SFU with `call.own_sfu()`, feeds the keys to LiveKit's key provider,
 publishes a test picture and counts the frames it receives. It is a crate
 apart, outside the workspace, because that SDK brings all of WebRTC along.
+`examples/web-call` is the Matrix side once more, built for wasm and run in a
+browser.
+
+A media layer has two things to mind. A key that is our own (`key.own`) is
+the one to encrypt with from then on: LiveKit's SDKs keep sending with the
+key index they were at until told otherwise. And every key comes with all
+the identities its device may have on an SFU, of which the SFU shows one.
 
 The core is in layers, each usable by itself: the event formats
 (`room_state`, `livekit`), state machines without I/O that say what to send

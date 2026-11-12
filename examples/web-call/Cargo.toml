@@ -1,0 +1,24 @@
+[package]
+name = "web-call"
+description = "vermiculatum in a browser: joins a call from wasm and reports what happens"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a member of the workspace: it only builds for wasm.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+futures-util = "0.3"
+gloo-timers = { version = "0.3", features = ["futures"] }
+js-sys = "0.3"
+matrix-sdk = { version = "0.19.1", default-features = false, features = ["e2e-encryption", "js"] }
+vermiculatum = { path = "../../crates/vermiculatum" }
+vermiculatum-matrix-sdk = { path = "../../crates/vermiculatum-matrix-sdk", features = ["js"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["console"] }
