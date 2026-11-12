@@ -1,26 +1,33 @@
-//! Joins the call of a room, shows who is in it, and leaves again.
+//! Joins the call of a room, reports what happens in it, and leaves again.
 //!
 //! Takes `HOMESERVER`, `USERNAME`, `PASSWORD` and `ROOM_ID` from the
-//! environment, and optionally `SECONDS`, how long to stay in the call.
+//! environment, and optionally `SECONDS`, how long to stay in the call. With
+//! `ABANDON` set it does not leave but just exits, as a device does whose
+//! battery runs out.
+
+#![recursion_limit = "256"]
 
 use std::env;
 use std::error::Error;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
-use vermiculatum::room_state::memberships;
-use vermiculatum::{JoinOptions, Slot};
-use vermiculatum_matrix_sdk::{SdkClient, member_events};
+use vermiculatum::Slot;
+use vermiculatum::call::Event;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let homeserver = env::var("HOMESERVER")?;
     let username = env::var("USERNAME")?;
     let password = env::var("PASSWORD")?;
     let room_id = env::var("ROOM_ID")?;
-    let seconds = env::var("SECONDS").map_or(Ok(5), |seconds| seconds.parse())?;
+    let seconds = env::var("SECONDS").map_or(Ok(10), |seconds| seconds.parse())?;
 
     let client = Client::builder().homeserver_url(homeserver).build().await?;
     client
@@ -32,32 +39,49 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let room = client
         .get_room(<&RoomId>::try_from(room_id.as_str())?)
         .ok_or("the user is not in that room")?;
+    let sync = tokio::spawn({
+        let client = client.clone();
+        let settings = SyncSettings::default().token(response.next_batch);
+        async move { client.sync(settings).await }
+    });
 
-    let sdk_client = SdkClient::new(client.clone()).ok_or("not logged in")?;
-    let call = sdk_client.room_call(&room, Slot::room_call());
-    let sent = call.join(JoinOptions::default()).await?;
-    println!(
-        "joined as {}: {}",
-        call.state_key(),
-        serde_json::to_string(&sent)?
-    );
-
-    tokio::time::sleep(Duration::from_secs(seconds)).await;
-    let settings = SyncSettings::default().token(response.next_batch);
-    client.sync_once(settings).await?;
-    let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-    for member in memberships(&member_events(&room).await?, &Slot::room_call(), now_ms) {
-        println!(
-            "in the call: {} {} on {:?}, as one of {:?}",
-            member.user_id,
-            member.device_id(),
-            member.transport().map(|transport| &transport.properties),
-            member.livekit_identities(),
-        );
+    let mut call = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), None).await?;
+    let stay = tokio::time::sleep(Duration::from_secs(seconds));
+    tokio::pin!(stay);
+    loop {
+        let event = tokio::select! {
+            event = call.events().next() => event,
+            () = &mut stay => break,
+        };
+        match event {
+            Some(Event::Status(status)) => println!("status: {status:?}"),
+            Some(Event::Members(members)) => {
+                let devices: Vec<_> = members
+                    .iter()
+                    .map(|member| format!("{} {}", member.user_id, member.device_id()))
+                    .collect();
+                println!("in the call: {devices:?}");
+            }
+            Some(Event::Key(key)) => println!(
+                "{} key {} of {} {}, starting with {:02x?}, for {:?}",
+                if key.own { "our" } else { "their" },
+                key.index,
+                key.user_id,
+                key.device_id,
+                &key.key[..4],
+                key.livekit_identities,
+            ),
+            None => break,
+        }
     }
 
-    call.leave().await?;
-    println!("left");
+    if env::var_os("ABANDON").is_some() {
+        println!("gone without a word");
+        std::process::exit(0);
+    }
+    let end = call.leave().await;
+    println!("left: {end:?}");
+    sync.abort();
     client.matrix_auth().logout().await?;
     Ok(())
 }

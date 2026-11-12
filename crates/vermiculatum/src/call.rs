@@ -133,7 +133,7 @@ impl Handle {
 pub fn start<C: MatrixClient, R: Runtime>(
     client: C,
     runtime: R,
-    room_id: impl Into<String>,
+    room_id: String,
     slot: Slot,
     owned_state_keys: bool,
     config: Config,
@@ -153,7 +153,7 @@ pub fn start<C: MatrixClient, R: Runtime>(
         ),
         client,
         runtime,
-        room_id: room_id.into(),
+        room_id,
         slot,
         events: event_sender,
     };

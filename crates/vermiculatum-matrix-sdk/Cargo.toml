@@ -7,15 +7,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-matrix-sdk = { version = "0.19.1", default-features = false }
+matrix-sdk = { version = "0.19.1", default-features = false, features = ["e2e-encryption", "experimental-send-custom-to-device"] }
+matrix-sdk-base = { version = "0.19.1", default-features = false, features = ["e2e-encryption"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 vermiculatum = { path = "../vermiculatum", version = "0.1.0" }
 
 [dev-dependencies]
 matrix-sdk = { version = "0.19.1", default-features = false, features = ["rustls-aws-lc-rs"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+futures-util.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
 workspace = true

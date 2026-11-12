@@ -1,0 +1,470 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use matrix_sdk::reqwest::{self, Method, StatusCode};
+use matrix_sdk::ruma::api::error::{ErrorKind as RumaErrorKind, RetryAfter};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, TransactionId, UserId};
+use matrix_sdk::{Client, HttpError};
+use matrix_sdk_base::crypto::CollectStrategy;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+use vermiculatum::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient, Transport};
+
+/// Why a request of the bridge failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// matrix-rust-sdk could not do it.
+    #[error(transparent)]
+    Sdk(#[from] matrix_sdk::Error),
+    /// A request to the homeserver failed.
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    /// A request the bridge makes by itself did not get an answer.
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+    /// The homeserver refused a request the bridge makes by itself.
+    #[error("the homeserver answered {status}: {errcode} {message}")]
+    Refused {
+        /// The HTTP status of the answer.
+        status: StatusCode,
+        /// The Matrix error code, or empty if the answer had none.
+        errcode: String,
+        /// What the homeserver has to say about it.
+        message: String,
+        /// How long the homeserver wants us to wait before trying again.
+        retry_after_ms: Option<u64>,
+    },
+    /// The homeserver answered with something else than expected.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// A Matrix ID is not one.
+    #[error(transparent)]
+    Id(#[from] IdParseError),
+    /// The store of the client's encryption failed.
+    #[error(transparent)]
+    CryptoStore(#[from] matrix_sdk::encryption::CryptoStoreError),
+    /// The client does not know the room.
+    #[error("room {0} is not known to the client")]
+    UnknownRoom(String),
+    /// The client is not logged in.
+    #[error("the client is not logged in")]
+    NotLoggedIn,
+}
+
+impl ClientError for Error {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Refused {
+                status,
+                errcode,
+                retry_after_ms,
+                ..
+            } => refusal_kind(*status, errcode, *retry_after_ms),
+            Self::Request(_) => ErrorKind::Transient,
+            Self::Sdk(error) => match error.as_client_api_error() {
+                Some(api_error) => api_error_kind(api_error),
+                None if matches!(error, matrix_sdk::Error::Http(_)) => ErrorKind::Transient,
+                None => ErrorKind::Permanent,
+            },
+            Self::Http(error) => match error.as_client_api_error() {
+                Some(api_error) => api_error_kind(api_error),
+                None => ErrorKind::Transient,
+            },
+            _ => ErrorKind::Permanent,
+        }
+    }
+}
+
+fn api_error_kind(error: &matrix_sdk::ruma::api::error::Error) -> ErrorKind {
+    let retry_after_ms = match error.error_kind() {
+        Some(RumaErrorKind::LimitExceeded(limit)) => match limit.retry_after {
+            Some(RetryAfter::Delay(delay)) => u64::try_from(delay.as_millis()).ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let errcode = error.error_kind().map(|kind| kind.errcode().to_string());
+    refusal_kind(
+        error.status_code,
+        errcode.as_deref().unwrap_or_default(),
+        retry_after_ms,
+    )
+}
+
+fn refusal_kind(status: StatusCode, errcode: &str, retry_after_ms: Option<u64>) -> ErrorKind {
+    match (status.as_u16(), errcode) {
+        (429, _) | (_, "M_LIMIT_EXCEEDED") => ErrorKind::RateLimited { retry_after_ms },
+        (
+            _,
+            "M_DELAY_TOO_LARGE" | "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE" | "M_MAX_DELAY_EXCEEDED",
+        ) => ErrorKind::DelayTooLarge,
+        (_, "M_UNRECOGNIZED") => ErrorKind::Unsupported,
+        (404, "M_NOT_FOUND") | (409, _) => ErrorKind::Gone,
+        (404 | 405, _) => ErrorKind::Unsupported,
+        // An access token that ran out is refreshed by the client's other
+        // requests, sync before all.
+        (401, _) | (500..=599, _) => ErrorKind::Transient,
+        _ => ErrorKind::Permanent,
+    }
+}
+
+/// Where the endpoints of delayed events have been over time, newest first.
+/// The last is not a path of its own but a way of using the old ones.
+const DELAYED_EVENT_PREFIXES: [Option<&str>; 3] = [
+    Some("/_matrix/client/v3"),
+    Some("/_matrix/client/unstable/org.matrix.msc4140"),
+    None,
+];
+const DELAYED_EVENT_UPDATE_PREFIXES: [Option<&str>; 3] = [
+    Some("/_matrix/client/v1"),
+    Some("/_matrix/client/unstable/org.matrix.msc4140"),
+    None,
+];
+
+/// A logged-in matrix-rust-sdk client, as vermiculatum's Matrix client.
+#[derive(Clone, Debug)]
+pub struct SdkClient {
+    client: Client,
+    user_id: String,
+    device_id: String,
+    share_strategy: CollectStrategy,
+    /// Which generation of the delayed event endpoints the homeserver has,
+    /// as far as we have found out.
+    delayed_events_generation: Arc<AtomicUsize>,
+}
+
+impl SdkClient {
+    /// `None` if the client is not logged in.
+    pub fn new(client: Client) -> Option<Self> {
+        let user_id = client.user_id()?.to_string();
+        let device_id = client.device_id()?.to_string();
+        Some(Self {
+            client,
+            user_id,
+            device_id,
+            share_strategy: CollectStrategy::default(),
+            delayed_events_generation: Arc::default(),
+        })
+    }
+
+    /// Sets which devices of the other members get our media keys. By
+    /// default all of them do.
+    #[must_use]
+    pub fn with_share_strategy(mut self, share_strategy: CollectStrategy) -> Self {
+        self.share_strategy = share_strategy;
+        self
+    }
+
+    /// Makes a request that matrix-rust-sdk has no way of making, or not in
+    /// the way that is needed.
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let mut url = self.client.homeserver();
+        url.set_path(path);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let mut request = self.client.http_client().request(method, url);
+        if let Some(token) = self.client.access_token() {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(body)?);
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        let retry_after_s = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        let body = response.bytes().await?;
+        if status.is_success() {
+            return Ok(serde_json::from_slice(&body)?);
+        }
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        Err(Error::Refused {
+            status,
+            errcode: body["errcode"].as_str().unwrap_or_default().to_owned(),
+            message: body["error"].as_str().unwrap_or_default().to_owned(),
+            retry_after_ms: retry_after_s
+                .map(|seconds| seconds * 1000)
+                .or_else(|| body["retry_after_ms"].as_u64()),
+        })
+    }
+
+    /// Tries a delayed event request in each of the ways homeservers have
+    /// had for it, starting with the one that worked before.
+    async fn delayed_event_request<'a, F>(&self, attempt: F) -> Result<Value, Error>
+    where
+        F: Fn(usize) -> (Method, String, Vec<(&'a str, String)>, Value),
+    {
+        let mut generation = self.delayed_events_generation.load(Ordering::Relaxed);
+        loop {
+            let (method, path, query, body) = attempt(generation);
+            let outcome = self.request(method, &path, &query, Some(&body)).await;
+            let unsupported = matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported);
+            if !unsupported || generation + 1 == DELAYED_EVENT_PREFIXES.len() {
+                return outcome;
+            }
+            generation += 1;
+            debug!(generation, "falling back to older delayed event endpoints");
+            self.delayed_events_generation
+                .store(generation, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks the homeserver for its transports at one of the paths the
+    /// endpoint has had. `None` if the homeserver does not know the path.
+    ///
+    /// This does not go through matrix-rust-sdk's typed request: that one
+    /// keeps only the properties of a transport it knows of, and loses the
+    /// `url` of a LiveKit transport.
+    async fn transports_at(&self, path: &str) -> Result<Option<Vec<Transport>>, Error> {
+        #[derive(Deserialize)]
+        struct Response {
+            transports: Option<Vec<Transport>>,
+            /// The name the property had before, which some homeservers
+            /// send instead or as well.
+            rtc_transports: Option<Vec<Transport>>,
+        }
+
+        match self.request(Method::GET, path, &[], None).await {
+            Ok(response) => {
+                let response: Response = serde_json::from_value(response)?;
+                let transports = response.transports.or(response.rtc_transports);
+                Ok(Some(transports.unwrap_or_default()))
+            }
+            // Also what homeservers from before M_UNRECOGNIZED answer.
+            Err(Error::Refused { status, .. }) if status == StatusCode::BAD_REQUEST => Ok(None),
+            Err(error) if error.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl MatrixClient for SdkClient {
+    type Error = Error;
+
+    fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    async fn send_state_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        state_key: &str,
+        content: Value,
+    ) -> Result<String, Error> {
+        let room = self
+            .client
+            .get_room(<&RoomId>::try_from(room_id)?)
+            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
+        let response = room
+            .send_state_event_raw(event_type, state_key, content)
+            .await?;
+        Ok(response.event_id.to_string())
+    }
+
+    async fn rtc_transports(&self) -> Result<Vec<Transport>, Error> {
+        for path in [
+            "/_matrix/client/v1/rtc/transports",
+            "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports",
+        ] {
+            if let Some(transports) = self.transports_at(path).await? {
+                return Ok(transports);
+            }
+        }
+        // Homeservers from before the endpoint list them in their well-known.
+        let advertised = self.client.well_known_rtc_transports().await?;
+        Ok(advertised
+            .iter()
+            .map(|transport| Transport {
+                kind: transport.transport_type().to_owned(),
+                properties: transport.data().into_owned(),
+            })
+            .collect())
+    }
+
+    async fn schedule_delayed_state_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        state_key: &str,
+        delay_ms: u64,
+        content: Value,
+    ) -> Result<String, Error> {
+        let room = encode(room_id);
+        let event_type = encode(event_type);
+        let transaction = TransactionId::new();
+        let response = self
+            .delayed_event_request(|generation| match DELAYED_EVENT_PREFIXES[generation] {
+                Some(prefix) => (
+                    Method::PUT,
+                    format!("{prefix}/rooms/{room}/delayed_event/{event_type}/{transaction}"),
+                    Vec::new(),
+                    json!({ "delay_ms": delay_ms, "state_key": state_key, "content": content }),
+                ),
+                // Before it had an endpoint of its own, the delay was a
+                // parameter to sending the event.
+                None => (
+                    Method::PUT,
+                    format!(
+                        "/_matrix/client/v3/rooms/{room}/state/{event_type}/{}",
+                        encode(state_key)
+                    ),
+                    vec![("org.matrix.msc4140.delay", delay_ms.to_string())],
+                    content.clone(),
+                ),
+            })
+            .await?;
+        match response["delay_id"].as_str() {
+            Some(delay_id) => Ok(delay_id.to_owned()),
+            // A homeserver that does not know the parameter has just sent
+            // the event, which for a leave does no harm.
+            None => Err(Error::Refused {
+                status: StatusCode::NOT_FOUND,
+                errcode: "M_UNRECOGNIZED".to_owned(),
+                message: "the homeserver gave no delay ID".to_owned(),
+                retry_after_ms: None,
+            }),
+        }
+    }
+
+    async fn update_delayed_event(
+        &self,
+        delay_id: &str,
+        action: DelayedEventAction,
+    ) -> Result<(), Error> {
+        let delay_id = encode(delay_id);
+        let action = match action {
+            DelayedEventAction::Send => "send",
+            DelayedEventAction::Restart => "restart",
+            DelayedEventAction::Cancel => "cancel",
+        };
+        self.delayed_event_request(|generation| {
+            match DELAYED_EVENT_UPDATE_PREFIXES[generation] {
+                Some(prefix) => (
+                    Method::POST,
+                    format!("{prefix}/delayed_events/{delay_id}/{action}"),
+                    Vec::new(),
+                    json!({}),
+                ),
+                // The action used to go in the body.
+                None => (
+                    Method::POST,
+                    format!(
+                        "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}"
+                    ),
+                    Vec::new(),
+                    json!({ "action": action }),
+                ),
+            }
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn send_encrypted_to_device(
+        &self,
+        event_type: &str,
+        recipients: &[Device],
+        content: Value,
+    ) -> Result<(), Error> {
+        let encryption = self.client.encryption();
+        let mut devices = Vec::new();
+        for recipient in recipients {
+            let user_id = <&UserId>::try_from(recipient.user_id.as_str())?;
+            let device_id = <&DeviceId>::from(recipient.device_id.as_str());
+            let mut device = encryption.get_device(user_id, device_id).await?;
+            if device.is_none() {
+                // Maybe we have just not heard of it yet.
+                if let Err(error) = encryption.request_user_identity(user_id).await {
+                    debug!(%error, %user_id, "could not ask for the devices of a member");
+                }
+                device = encryption.get_device(user_id, device_id).await?;
+            }
+            match device {
+                Some(device) => devices.push(device),
+                None => warn!(%user_id, %device_id, "no such device to send our media key to"),
+            }
+        }
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let content = Raw::new(&content)?.cast_unchecked();
+        let failures = encryption
+            .encrypt_and_send_raw_to_device(
+                devices.iter().collect(),
+                event_type,
+                content,
+                self.share_strategy.clone(),
+            )
+            .await?;
+        for (user_id, device_id) in failures {
+            warn!(%user_id, %device_id, "could not encrypt our media key for a device");
+        }
+        Ok(())
+    }
+}
+
+/// Percent-encodes a path segment.
+fn encode(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_the_refusals_apart() {
+        let kind = |status: u16, errcode| {
+            refusal_kind(StatusCode::from_u16(status).unwrap(), errcode, Some(7))
+        };
+        assert_eq!(kind(404, "M_NOT_FOUND"), ErrorKind::Gone);
+        assert_eq!(kind(409, "M_UNKNOWN"), ErrorKind::Gone);
+        assert_eq!(kind(404, "M_UNRECOGNIZED"), ErrorKind::Unsupported);
+        assert_eq!(kind(405, ""), ErrorKind::Unsupported);
+        assert_eq!(kind(400, "M_DELAY_TOO_LARGE"), ErrorKind::DelayTooLarge);
+        assert_eq!(
+            kind(429, "M_LIMIT_EXCEEDED"),
+            ErrorKind::RateLimited {
+                retry_after_ms: Some(7)
+            }
+        );
+        assert_eq!(kind(502, ""), ErrorKind::Transient);
+        assert_eq!(kind(403, "M_FORBIDDEN"), ErrorKind::Permanent);
+    }
+
+    #[test]
+    fn encodes_path_segments() {
+        assert_eq!(encode("!room:example.com"), "%21room%3Aexample.com");
+        assert_eq!(encode("_@a:b_D_m.call"), "_%40a%3Ab_D_m.call");
+        assert_eq!(encode("a/b c"), "a%2Fb%20c");
+    }
+}

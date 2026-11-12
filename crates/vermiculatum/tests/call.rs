@@ -303,7 +303,14 @@ fn start(
         keys,
         ..Config::default()
     };
-    call::start(world, world, ROOM, Slot::room_call(), false, config)
+    call::start(
+        world,
+        world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    )
 }
 
 fn other(user: &str, device: &str, ts: u64) -> MemberEvent {
@@ -551,8 +558,14 @@ fn does_not_start_without_a_transport() {
         transports: vec![serde_json::from_value(transport).unwrap()],
         ..Config::default()
     };
-    let (_handle, _events, call) =
-        call::start(&world, &world, ROOM, Slot::room_call(), false, config);
+    let (_handle, _events, call) = call::start(
+        &world,
+        &world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    );
     let mut call = pin!(call);
     let end = pass(&world, &mut call, 1_000);
     assert!(matches!(end, Some(Err(call::Error::NoTransport))));
