@@ -6,9 +6,15 @@
 //! real Matrix SDK. Media is out of scope as well; it belongs to the client of
 //! the transport, such as LiveKit's.
 //!
-//! What is here so far is joining and leaving a call in the room-state format
-//! ([`room_state`]), which is the one deployed clients understand, and reading
-//! who else is in it.
+//! The crate is in layers, each usable by itself:
+//!
+//! - [`room_state`] and [`livekit`] are the formats: what a membership event
+//!   looks like and how its transports are read.
+//! - [`upkeep`] and [`keys`] are state machines without I/O or a clock. They
+//!   say what to send when, to keep our membership alive and to exchange
+//!   media keys.
+//! - [`call`] runs those against a [`MatrixClient`], and is what an
+//!   application normally uses.
 
 pub mod call;
 mod client;

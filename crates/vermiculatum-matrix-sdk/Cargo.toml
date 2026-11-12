@@ -15,6 +15,10 @@ thiserror.workspace = true
 tracing.workspace = true
 vermiculatum = { path = "../vermiculatum", version = "0.1.0" }
 
+[features]
+# For building for the web, as matrix-sdk needs it.
+js = ["matrix-sdk/js"]
+
 [dev-dependencies]
 matrix-sdk = { version = "0.19.1", default-features = false, features = ["rustls-aws-lc-rs"] }
 futures-util.workspace = true

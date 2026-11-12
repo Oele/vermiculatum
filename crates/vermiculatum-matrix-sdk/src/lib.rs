@@ -4,7 +4,7 @@
 //! a room and keeps it there, wiring the call up to the client's sync.
 //!
 //! Underneath, [`SdkClient`] wraps a logged-in [`matrix_sdk::Client`] into
-//! the [`MatrixClient`] the core asks for, and [`SdkRuntime`] gives the core
+//! the [`vermiculatum::MatrixClient`] the core asks for, and [`SdkRuntime`] gives the core
 //! its clock.
 
 mod client;

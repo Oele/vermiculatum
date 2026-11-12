@@ -8,16 +8,49 @@ who else is there. It leaves the media itself to the client of the transport,
 such as LiveKit's.
 
 - `crates/vermiculatum` is the core. It has no Matrix SDK inside: it talks to
-  "a Matrix client" through a small trait, and builds natively and for
-  `wasm32-unknown-unknown`.
-- `crates/vermiculatum-matrix-sdk` connects the core to matrix-rust-sdk. Its
-  `call` example joins the call of a room and leaves again.
+  "a Matrix client" through a small trait, takes its clock from the
+  application, and builds natively and for `wasm32-unknown-unknown`.
+- `crates/vermiculatum-matrix-sdk` connects the core to matrix-rust-sdk.
 
 ## Status
 
-Early. The core can join and leave a call in the room-state format
-(`org.matrix.msc3401.call.member`) and read the memberships of others. A
-membership is not kept alive yet, and there is no key exchange.
+Early, and not yet tried against other call clients.
+
+What is there, in the room-state format of membership
+(`org.matrix.msc3401.call.member`):
+
+- joining and leaving a call, and reading who is in it;
+- keeping the membership alive: renewing it before it expires, and a delayed
+  leave event (MSC4140) by which the homeserver ends the membership of a
+  device that vanished;
+- per-member media keys, sent to the other members' devices in Olm-encrypted
+  to-device messages, and replaced as members come and go.
+
+What is not: the sticky-event format of membership (`m.rtc.member`), replacing
+keys on a schedule, and getting tokens for the SFU.
+
+## Use
+
+With matrix-rust-sdk, for a `room` of a client that is syncing:
+
+```rust
+let mut call = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), None).await?;
+while let Some(event) = call.events().next().await {
+    match event {
+        Event::Status(status) => { /* joining, joined, disconnected, … */ }
+        Event::Members(members) => { /* who is in the call now */ }
+        Event::Key(key) => { /* hand it to the media layer */ }
+    }
+}
+```
+
+`crates/vermiculatum-matrix-sdk/examples/call.rs` is a whole program around
+this.
+
+The core is in layers, each usable by itself: the event formats
+(`room_state`, `livekit`), state machines without I/O that say what to send
+when (`upkeep`, `keys`), and a driver that runs those against a Matrix client
+(`call`).
 
 ## Origin
 

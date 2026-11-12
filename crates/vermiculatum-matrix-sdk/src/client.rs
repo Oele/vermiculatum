@@ -105,7 +105,7 @@ fn refusal_kind(status: StatusCode, errcode: &str, retry_after_ms: Option<u64>) 
         (404 | 405, _) => ErrorKind::Unsupported,
         // An access token that ran out is refreshed by the client's other
         // requests, sync before all.
-        (401, _) | (500..=599, _) => ErrorKind::Transient,
+        (401 | 500..=599, _) => ErrorKind::Transient,
         _ => ErrorKind::Permanent,
     }
 }
@@ -216,10 +216,27 @@ impl SdkClient {
                 return outcome;
             }
             generation += 1;
+            // The oldest way is only safe with a homeserver that knows it:
+            // any other would take the request for an ordinary one and send
+            // the event at once.
+            if DELAYED_EVENT_PREFIXES[generation].is_none()
+                && !self.has_early_delayed_events().await
+            {
+                return outcome;
+            }
             debug!(generation, "falling back to older delayed event endpoints");
             self.delayed_events_generation
                 .store(generation, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the homeserver says it has delayed events as they were
+    /// before they got endpoints of their own.
+    async fn has_early_delayed_events(&self) -> bool {
+        let versions = self
+            .request(Method::GET, "/_matrix/client/versions", &[], None)
+            .await;
+        versions.is_ok_and(|versions| versions["unstable_features"]["org.matrix.msc4140"] == true)
     }
 
     /// Asks the homeserver for its transports at one of the paths the
@@ -397,9 +414,10 @@ impl MatrixClient for SdkClient {
                 }
                 device = encryption.get_device(user_id, device_id).await?;
             }
-            match device {
-                Some(device) => devices.push(device),
-                None => warn!(%user_id, %device_id, "no such device to send our media key to"),
+            if let Some(device) = device {
+                devices.push(device);
+            } else {
+                warn!(%user_id, %device_id, "no such device to send our media key to");
             }
         }
         if devices.is_empty() {
