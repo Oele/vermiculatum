@@ -14,7 +14,8 @@ such as LiveKit's.
 
 ## Status
 
-Early, and not yet tried against other call clients.
+Early. A call with end-to-end encrypted video in both directions works
+against Element Call, on a homeserver with its own LiveKit SFU.
 
 What is there, in the room-state format of membership
 (`org.matrix.msc3401.call.member`):
@@ -26,8 +27,11 @@ What is there, in the room-state format of membership
 - per-member media keys, sent to the other members' devices in Olm-encrypted
   to-device messages, and replaced as members come and go.
 
-What is not: the sticky-event format of membership (`m.rtc.member`), replacing
-keys on a schedule, and getting tokens for the SFU.
+- tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
+  or from the standalone token service that came before.
+
+What is not: the sticky-event format of membership (`m.rtc.member`), and
+replacing keys on a schedule.
 
 ## Use
 
@@ -45,7 +49,10 @@ while let Some(event) = call.events().next().await {
 ```
 
 `crates/vermiculatum-matrix-sdk/examples/call.rs` is a whole program around
-this.
+this. `examples/livekit-call` adds the media with LiveKit's Rust SDK: it gets
+into the SFU with `call.own_sfu()`, feeds the keys to LiveKit's key provider,
+publishes a test picture and counts the frames it receives. It is a crate
+apart, outside the workspace, because that SDK brings all of WebRTC along.
 
 The core is in layers, each usable by itself: the event formats
 (`room_state`, `livekit`), state machines without I/O that say what to send

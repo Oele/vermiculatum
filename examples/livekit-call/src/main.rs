@@ -70,15 +70,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..KeyProviderOptions::default()
     });
     let mut options = RoomOptions::default();
+    // Not every SFU has the newer signalling that goes with a single peer
+    // connection, and the SDK does not fall back by itself everywhere.
+    options.single_peer_connection = false;
     if encrypted {
         options.encryption = Some(E2eeOptions {
             encryption_type: EncryptionType::Gcm,
             key_provider: key_provider.clone(),
         });
     }
-    let sfu = call.own_sfu().await?;
+    let mut sfu = call.own_sfu().await?;
+    // For finding out what stands between us and an SFU: go to it directly.
+    if let Ok(url) = env::var("SFU_URL") {
+        sfu.url = url;
+    }
     println!("connecting to the SFU at {}", sfu.url);
-    let (room, mut room_events) = Room::connect(&sfu.url, &sfu.jwt, options).await?;
+    // LiveKit's native SDKs send the token in a header, browsers in the
+    // URL. An SFU behind a relay that only passes the URL on needs the
+    // latter, and an SFU reached directly accepts both.
+    let separator = if sfu.url.contains('?') { '&' } else { '?' };
+    let url = format!("{}{separator}access_token={}", sfu.url, sfu.jwt);
+    let (room, mut room_events) = Room::connect(&url, &sfu.jwt, options).await?;
     println!("connected as {}", room.local_participant().identity());
 
     let source = NativeVideoSource::new(
@@ -88,10 +100,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
         false,
     );
-    let track = LocalVideoTrack::create_video_track(
-        "test picture",
-        RtcVideoSource::Native(source.clone()),
-    );
+    let track =
+        LocalVideoTrack::create_video_track("test picture", RtcVideoSource::Native(source.clone()));
     let publish_options = TrackPublishOptions {
         source: TrackSource::Camera,
         video_codec: VideoCodec::VP8,
@@ -140,7 +150,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     println!("video track from {}", participant.identity());
                     tokio::spawn(count_frames(
                         participant.identity().to_string(),
-                        NativeVideoStream::new(track.rtc_track(), None),
+                        NativeVideoStream::new(track.rtc_track()),
                     ));
                 }
                 Some(RoomEvent::TrackSubscribed { participant, .. }) => {
@@ -181,7 +191,11 @@ async fn test_picture(source: NativeVideoSource) {
         for (row, line) in luma.chunks_mut(WIDTH as usize).enumerate() {
             for (column, pixel) in line.iter_mut().enumerate() {
                 // Diagonal bars that move.
-                *pixel = if (row + column + tick as usize * 4) / 40 % 2 == 0 { 200 } else { 60 };
+                *pixel = if (row + column + tick as usize * 4) / 40 % 2 == 0 {
+                    200
+                } else {
+                    60
+                };
             }
         }
         blue.fill((tick * 2 % 256) as u8);
