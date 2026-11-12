@@ -114,7 +114,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let stay = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(stay);
+    let mut own_key_index = None;
     loop {
+        // What we send is encrypted with the key of the index its cryptor
+        // is at, and LiveKit leaves moving that along to us: without it
+        // our media stays on a key that newcomers never got.
+        if let Some(index) = own_key_index {
+            let own_identity = room.local_participant().identity();
+            for ((identity, _), cryptor) in room.e2ee_manager().frame_cryptors() {
+                if identity == own_identity && cryptor.key_index() != index {
+                    cryptor.set_key_index(index);
+                }
+            }
+        }
         tokio::select! {
             event = call.events().next() => match event {
                 Some(Event::Status(status)) => println!("status: {status:?}"),
@@ -138,6 +150,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     for identity in &key.livekit_identities {
                         let identity = ParticipantIdentity(identity.clone());
                         key_provider.set_key(&identity, key.index.into(), key.key.clone());
+                    }
+                    if key.own {
+                        own_key_index = Some(i32::from(key.index));
                     }
                 }
                 None => break,
@@ -191,7 +206,7 @@ async fn test_picture(source: NativeVideoSource) {
         for (row, line) in luma.chunks_mut(WIDTH as usize).enumerate() {
             for (column, pixel) in line.iter_mut().enumerate() {
                 // Diagonal bars that move.
-                *pixel = if (row + column + tick as usize * 4) / 40 % 2 == 0 {
+                *pixel = if ((row + column + tick as usize * 4) / 40).is_multiple_of(2) {
                     200
                 } else {
                     60
