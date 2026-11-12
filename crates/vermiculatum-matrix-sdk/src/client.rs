@@ -10,6 +10,7 @@ use matrix_sdk_base::crypto::CollectStrategy;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
+use vermiculatum::livekit::TokenRequest;
 use vermiculatum::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient, Transport};
 
 /// Why a request of the bridge failed.
@@ -48,6 +49,9 @@ pub enum Error {
     /// The client does not know the room.
     #[error("room {0} is not known to the client")]
     UnknownRoom(String),
+    /// There is no SFU to publish on that we can get a token for.
+    #[error("no SFU to publish on")]
+    NoSfu,
     /// The client is not logged in.
     #[error("the client is not logged in")]
     NotLoggedIn,
@@ -314,6 +318,31 @@ impl MatrixClient for SdkClient {
                 properties: transport.data().into_owned(),
             })
             .collect())
+    }
+
+    async fn livekit_token(&self, request: &TokenRequest) -> Result<String, Error> {
+        let body = serde_json::to_value(request)?;
+        let mut outcome = Err(Error::NotLoggedIn);
+        for prefix in [
+            "/_matrix/client/v1",
+            "/_matrix/client/unstable/io.element.msc4195",
+        ] {
+            let path = format!("{prefix}/rtc/livekit/get_token");
+            outcome = self.request(Method::POST, &path, &[], Some(&body)).await;
+            let unsupported = matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported);
+            if !unsupported {
+                break;
+            }
+        }
+        match outcome?["jwt"].as_str() {
+            Some(jwt) => Ok(jwt.to_owned()),
+            None => Err(Error::Refused {
+                status: StatusCode::OK,
+                errcode: String::new(),
+                message: "the homeserver gave no token".to_owned(),
+                retry_after_ms: None,
+            }),
+        }
     }
 
     async fn schedule_delayed_state_event(

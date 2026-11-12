@@ -22,8 +22,9 @@ use matrix_sdk::ruma::events::{False, StateEventType};
 use serde::Deserialize;
 use serde_json::Value;
 use vermiculatum::call::{self, Config, Events, Handle, Runtime};
-use vermiculatum::room_state::{self, MemberEvent};
-use vermiculatum::{Slot, keys};
+use vermiculatum::livekit::{self, TokenRequest};
+use vermiculatum::room_state::{self, MemberEvent, Membership};
+use vermiculatum::{MatrixClient, Slot, Transport, keys};
 
 pub use client::{Error, SdkClient};
 pub use matrix_sdk_base::crypto::CollectStrategy;
@@ -51,6 +52,10 @@ pub type CallError = call::Error<Error>;
 /// that to be done.
 #[derive(Debug)]
 pub struct Call {
+    client: SdkClient,
+    room_id: String,
+    slot: Slot,
+    transports: Vec<Transport>,
     handle: Handle,
     events: Events,
     task: JoinHandle<Result<(), CallError>>,
@@ -62,6 +67,48 @@ impl Call {
     /// the media layer. The stream ends when the call does.
     pub fn events(&mut self) -> &mut Events {
         &mut self.events
+    }
+
+    /// How to get into the SFU our own media goes to.
+    pub async fn own_sfu(&self) -> Result<SfuAccess, Error> {
+        let transport = livekit::select(&self.transports).ok_or(Error::NoSfu)?;
+        let access = self.access(transport, self.client.user_id()).await?;
+        access.ok_or(Error::NoSfu)
+    }
+
+    /// How to get into the SFU the media of a member comes from. `None` if
+    /// the member does not publish on an SFU that we can get a token for.
+    ///
+    /// Members of one homeserver are usually on the same SFU, which takes
+    /// one connection for all of them: compare the URLs.
+    pub async fn sfu_of(&self, member: &Membership) -> Result<Option<SfuAccess>, Error> {
+        match member.transport() {
+            Some(transport) => self.access(transport, &member.user_id).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn access(
+        &self,
+        transport: &Transport,
+        publisher: &str,
+    ) -> Result<Option<SfuAccess>, Error> {
+        let request = TokenRequest::new(
+            transport,
+            publisher,
+            &self.room_id,
+            &self.slot,
+            self.client.user_id(),
+            self.client.device_id(),
+        );
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        let jwt = self.client.livekit_token(&request).await?;
+        Ok(Some(SfuAccess {
+            url: request.url,
+            jwt,
+        }))
     }
 
     /// Leaves the call, and tells how it ended.
@@ -79,6 +126,16 @@ impl Call {
             Err(_) => Ok(()),
         }
     }
+}
+
+/// What it takes to connect to the LiveKit room of a call on an SFU.
+#[derive(Clone, Debug)]
+pub struct SfuAccess {
+    /// The WebSocket URL of the SFU.
+    pub url: String,
+    /// The token that lets us in. It does not last: get a new one for each
+    /// connection.
+    pub jwt: String,
 }
 
 /// A membership event as sync delivers it.
@@ -130,21 +187,25 @@ impl SyncEvent for SyncKeyEvent {
 pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Call, Error> {
     let client = room.client();
     let sdk_client = SdkClient::new(client.clone()).ok_or(Error::NotLoggedIn)?;
-    let config = match config {
+    let mut config = match config {
         Some(config) => config,
         None => Config {
             keys: (room.latest_encryption_state().await?.is_encrypted()).then(Default::default),
             ..Config::default()
         },
     };
+    if config.transports.is_empty() {
+        config.transports = sdk_client.rtc_transports().await?;
+    }
+    let transports = config.transports.clone();
     let owned_state_keys = room
         .version()
         .is_some_and(|version| room_state::has_owned_state_keys(version.as_str()));
     let (handle, events, call) = call::start(
-        sdk_client,
+        sdk_client.clone(),
         SdkRuntime,
         room.room_id().to_string(),
-        slot,
+        slot.clone(),
         owned_state_keys,
         config,
     );
@@ -177,6 +238,10 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
     });
 
     Ok(Call {
+        client: sdk_client,
+        room_id: room.room_id().to_string(),
+        slot,
+        transports,
         handle,
         events,
         task: spawn(call),

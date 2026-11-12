@@ -147,6 +147,13 @@ impl MatrixClient for &World {
         ready(Ok(vec![serde_json::from_value(transport).unwrap()]))
     }
 
+    fn livekit_token(
+        &self,
+        _: &vermiculatum::livekit::TokenRequest,
+    ) -> impl Future<Output = Result<String, Refused>> {
+        ready(Err(Refused(ErrorKind::Unsupported)))
+    }
+
     fn schedule_delayed_state_event(
         &self,
         room_id: &str,

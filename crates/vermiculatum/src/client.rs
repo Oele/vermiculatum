@@ -3,6 +3,7 @@ use std::future::Future;
 use serde_json::Value;
 
 use crate::Transport;
+use crate::livekit::TokenRequest;
 
 /// What this crate needs from a Matrix client, for one logged-in device.
 ///
@@ -30,6 +31,13 @@ pub trait MatrixClient {
     /// The transports the user's homeserver offers, in its order of
     /// preference. Empty if it offers none.
     fn rtc_transports(&self) -> impl Future<Output = Result<Vec<Transport>, Self::Error>>;
+
+    /// Asks the homeserver for a token that gets us into the LiveKit room
+    /// of a call on an SFU (MSC4195).
+    fn livekit_token(
+        &self,
+        request: &TokenRequest,
+    ) -> impl Future<Output = Result<String, Self::Error>>;
 
     /// Has the homeserver send a state event `delay_ms` from now unless told
     /// otherwise in the meantime (MSC4140), and returns the delay ID by which

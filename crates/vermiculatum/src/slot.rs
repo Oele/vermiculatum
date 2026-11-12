@@ -13,6 +13,18 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// The slot ID as MSC4143 has it, `{application}#{id}`, which is how a
+    /// slot is named outside of room-state memberships. The call of the room
+    /// goes by the id `ROOM` there.
+    pub fn slot_id(&self) -> String {
+        let id = if self.application == CALL_APPLICATION && self.id.is_empty() {
+            "ROOM"
+        } else {
+            &self.id
+        };
+        format!("{}#{id}", self.application)
+    }
+
     /// The call of the room itself, the one every client joins by default.
     pub fn room_call() -> Self {
         Self {

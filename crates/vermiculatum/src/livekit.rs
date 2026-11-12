@@ -2,9 +2,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::Transport;
+use crate::{Slot, Transport};
 
 /// The transport type of the MSC.
 pub const TRANSPORT_TYPE: &str = "m.livekit";
@@ -50,6 +51,56 @@ impl<'a> LivekitTransport<'a> {
             url,
             service_url,
             server_name,
+        })
+    }
+}
+
+/// What to ask a homeserver for to get into the LiveKit room of a call on
+/// one SFU: the body of a `get_token` request. The token that comes back is
+/// good for publishing there, if the SFU allows us to, and for subscribing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TokenRequest {
+    /// The WebSocket URL of the SFU.
+    pub url: String,
+    /// The room the call is in.
+    pub room_id: String,
+    /// The slot of the call: see [`Slot::slot_id`].
+    pub slot_id: String,
+    /// The id our own membership goes by.
+    pub member_id: String,
+    /// The homeserver the SFU belongs to, when it is not our own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+impl TokenRequest {
+    /// The request for the SFU a member publishes on, which is where to
+    /// find its media. `None` if the member's transport is not an SFU that
+    /// hands out tokens this way.
+    ///
+    /// `publisher` is the Matrix ID of that member, and `user_id` and
+    /// `device_id` are our own. For our own SFU the two users are the same.
+    pub fn new(
+        transport: &Transport,
+        publisher: &str,
+        room_id: &str,
+        slot: &Slot,
+        user_id: &str,
+        device_id: &str,
+    ) -> Option<Self> {
+        let livekit = LivekitTransport::from_transport(transport)?;
+        let server_of = |user: &str| user.split_once(':').map(|(_, server)| server.to_owned());
+        let server_name = match livekit.server_name {
+            Some(server_name) => Some(server_name.to_owned()),
+            None => server_of(publisher),
+        };
+        Some(Self {
+            url: livekit.url?.to_owned(),
+            room_id: room_id.to_owned(),
+            slot_id: slot.slot_id(),
+            member_id: legacy_participant_identity(user_id, device_id),
+            // Our own homeserver is what a homeserver assumes.
+            server_name: server_name.filter(|server| Some(server) != server_of(user_id).as_ref()),
         })
     }
 }
@@ -156,6 +207,47 @@ mod tests {
         ] {
             assert_eq!(LivekitTransport::from_transport(&transport(invalid)), None);
         }
+    }
+
+    #[test]
+    fn asks_for_a_token_for_the_sfu_of_a_member() {
+        let room_call = Slot::room_call();
+        let request = |transport, publisher| {
+            TokenRequest::new(
+                &transport,
+                publisher,
+                "!r:a.org",
+                &room_call,
+                "@me:a.org",
+                "DEV",
+            )
+        };
+        let ours = transport(json!({ "type": "livekit", "url": "wss://sfu.a.org" }));
+        assert_eq!(
+            serde_json::to_value(request(ours.clone(), "@me:a.org")).unwrap(),
+            json!({
+                "url": "wss://sfu.a.org",
+                "room_id": "!r:a.org",
+                "slot_id": "m.call#ROOM",
+                "member_id": "@me:a.org:DEV",
+            })
+        );
+
+        // The SFU of a member from elsewhere belongs to its homeserver,
+        // unless the member says whose it is.
+        let theirs = request(ours, "@them:b.org:8448").unwrap();
+        assert_eq!(theirs.server_name.as_deref(), Some("b.org:8448"));
+        let borrowed = transport(json!({
+            "type": "m.livekit",
+            "url": "wss://sfu.c.org",
+            "server_name": "c.org",
+        }));
+        let theirs = request(borrowed, "@them:b.org").unwrap();
+        assert_eq!(theirs.server_name.as_deref(), Some("c.org"));
+
+        let service_only =
+            transport(json!({ "type": "livekit", "livekit_service_url": "https://j" }));
+        assert_eq!(request(service_only, "@me:a.org"), None);
     }
 
     #[test]
