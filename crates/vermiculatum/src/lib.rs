@@ -10,6 +10,7 @@
 //! ([`room_state`]), which is the one deployed clients understand, and reading
 //! who else is in it.
 
+pub mod call;
 mod client;
 pub mod keys;
 pub mod livekit;

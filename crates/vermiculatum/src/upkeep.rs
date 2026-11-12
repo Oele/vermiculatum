@@ -373,7 +373,7 @@ impl Upkeep {
             Sent::Schedule => self.scheduled(now_ms, outcome),
             Sent::Restart => self.restarted(now_ms, outcome.map(drop)),
             Sent::SendNow | Sent::Cancel => {
-                self.delayed_leave_ended(now_ms, sent, outcome.map(drop))
+                self.delayed_leave_ended(now_ms, sent, outcome.map(drop));
             }
             Sent::Join => self.join_sent(now_ms, outcome.map(drop)),
             Sent::Renew => self.renewal_sent(now_ms, outcome.map(drop)),
