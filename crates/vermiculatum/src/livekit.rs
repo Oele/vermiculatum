@@ -79,6 +79,30 @@ pub fn legacy_participant_identity(sender: &str, device_id: &str) -> String {
     format!("{sender}:{device_id}")
 }
 
+/// The identities a member may have on the SFUs of the transports it
+/// publishes on. Which one depends on how the member got its token, so look
+/// for any.
+pub fn identities(
+    transports: &[Transport],
+    user_id: &str,
+    device_id: &str,
+    member_id: &str,
+) -> Vec<String> {
+    let livekit = || {
+        transports
+            .iter()
+            .filter_map(LivekitTransport::from_transport)
+    };
+    let mut identities = Vec::new();
+    if livekit().any(|t| t.url.is_some()) {
+        identities.push(participant_identity(user_id, member_id));
+    }
+    if livekit().any(|t| t.service_url.is_some()) {
+        identities.push(legacy_participant_identity(user_id, device_id));
+    }
+    identities
+}
+
 /// Unpadded base64 of the SHA-256 of the canonical JSON array of two strings.
 fn hashed_pair(first: &str, second: &str) -> String {
     // For an array of strings serde_json's compact output is canonical JSON.

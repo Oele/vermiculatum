@@ -222,24 +222,23 @@ impl Membership {
         livekit::select(self.transports()).or_else(|| self.transports().first())
     }
 
+    /// The id the member goes by in key messages and towards the media
+    /// backend.
+    pub fn member_id(&self) -> String {
+        self.content.membership_id.clone().unwrap_or_else(|| {
+            livekit::legacy_participant_identity(&self.user_id, self.device_id())
+        })
+    }
+
     /// The identities the member may have on the SFUs of its transports.
     /// Which one depends on how the member got its token, so look for any.
     pub fn livekit_identities(&self) -> Vec<String> {
-        let legacy = livekit::legacy_participant_identity(&self.user_id, self.device_id());
-        let livekit = || {
-            self.transports()
-                .iter()
-                .filter_map(LivekitTransport::from_transport)
-        };
-        let mut identities = Vec::new();
-        if livekit().any(|t| t.url.is_some()) {
-            let member_id = self.content.membership_id.as_deref().unwrap_or(&legacy);
-            identities.push(livekit::participant_identity(&self.user_id, member_id));
-        }
-        if livekit().any(|t| t.service_url.is_some()) {
-            identities.push(legacy);
-        }
-        identities
+        livekit::identities(
+            self.transports(),
+            &self.user_id,
+            self.device_id(),
+            &self.member_id(),
+        )
     }
 }
 

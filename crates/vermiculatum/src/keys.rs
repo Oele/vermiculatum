@@ -1,0 +1,658 @@
+//! The media keys of a call: handing out our own and taking in those of the
+//! other members.
+//!
+//! Every member encrypts its media with a key of its own, which it sends to
+//! the devices of the other members in to-device messages encrypted with
+//! Olm. [`KeyManager`] decides when our key is replaced and who gets which
+//! key, and matches the keys that come in to the members they are of. Like
+//! [`crate::upkeep::Upkeep`] it does no I/O and has no clock: see
+//! [`KeyManager::poll`].
+//!
+//! Our key is replaced whenever a member leaves, so that it cannot read what
+//! comes after, and when a member joins, so that it cannot read what came
+//! before — except when the key is so new that it is not worth it.
+
+use std::collections::VecDeque;
+
+use base64::Engine as _;
+use base64::alphabet;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use serde_json::{Value, json};
+
+use crate::client::Device;
+use crate::room_state::Membership;
+
+/// The type of the to-device message that carries a key.
+pub const EVENT_TYPE: &str = "io.element.call.encryption_keys";
+
+/// The length of the keys we make, which is what LiveKit asks for.
+pub const KEY_LENGTH: usize = 32;
+
+/// Keys arrive in whatever base64 their sender prefers.
+const LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// How many keys to hold on to for members we have not seen join yet.
+const MAX_UNMATCHED: usize = 128;
+
+/// How to hand out keys.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// How long after sending a new key we start using it, to give it time
+    /// to arrive.
+    pub use_key_delay_ms: u64,
+    /// A key younger than this is shared with a member that joins instead of
+    /// being replaced.
+    pub rotation_grace_ms: u64,
+    /// How long to wait after failing to send a key before trying again.
+    pub retry_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            use_key_delay_ms: 1_000,
+            rotation_grace_ms: 10_000,
+            retry_ms: 3_000,
+        }
+    }
+}
+
+/// A key to hand to the media layer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MediaKey {
+    /// The user whose media the key is for.
+    pub user_id: String,
+    /// The device whose media the key is for.
+    pub device_id: String,
+    /// The identities that device may have on a LiveKit SFU.
+    pub livekit_identities: Vec<String>,
+    /// The index of the key, which media encrypted with it carries.
+    pub index: u8,
+    /// The key material.
+    pub key: Vec<u8>,
+    /// Whether this is our own key, to encrypt with from now on.
+    pub own: bool,
+}
+
+impl std::fmt::Debug for MediaKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaKey")
+            .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
+            .field("livekit_identities", &self.livekit_identities)
+            .field("index", &self.index)
+            .field("own", &self.own)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A key message to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendKey {
+    /// The devices to send it to, each encrypted with Olm.
+    pub recipients: Vec<Device>,
+    /// The content of the message, of type [`EVENT_TYPE`].
+    pub content: Value,
+}
+
+/// What [`KeyManager::poll`] wants to happen next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Poll {
+    /// Send this and report with [`KeyManager::sent`] how that went.
+    Send(SendKey),
+    /// Hand this key to the media layer, and poll again.
+    Key(MediaKey),
+    /// Nothing to do until this time, or at all until something changes when
+    /// there is no time.
+    Wait(Option<u64>),
+}
+
+/// A member's device and the membership it has now: a device that leaves and
+/// comes back is a different recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Recipient {
+    device: Device,
+    created_ts: u64,
+}
+
+struct Outbound {
+    key: Vec<u8>,
+    index: u8,
+    created_at: u64,
+    shared_with: Vec<Recipient>,
+    /// Whether the media layer has been told to encrypt with it.
+    in_use: bool,
+}
+
+struct Received {
+    user_id: String,
+    device_id: String,
+    member_id: String,
+    index: u8,
+    key: Vec<u8>,
+    delivered: bool,
+}
+
+/// The state machine for the media keys of one call.
+pub struct KeyManager {
+    config: Config,
+    room_id: String,
+    own: Device,
+    own_member_id: String,
+    own_identities: Vec<String>,
+    joined: bool,
+    members: Vec<Membership>,
+    outbound: Option<Outbound>,
+    sending: Option<Vec<Recipient>>,
+    use_at: Option<u64>,
+    retry_at: u64,
+    received: Vec<Received>,
+    ready: VecDeque<MediaKey>,
+}
+
+impl KeyManager {
+    /// `own_identities` are the identities our device has on the SFUs it
+    /// publishes on: see [`crate::livekit::identities`].
+    pub fn new(
+        config: Config,
+        room_id: impl Into<String>,
+        own: Device,
+        own_identities: Vec<String>,
+    ) -> Self {
+        let own_member_id =
+            crate::livekit::legacy_participant_identity(&own.user_id, &own.device_id);
+        Self {
+            config,
+            room_id: room_id.into(),
+            own,
+            own_member_id,
+            own_identities,
+            joined: false,
+            members: Vec::new(),
+            outbound: None,
+            sending: None,
+            use_at: None,
+            retry_at: 0,
+            received: Vec::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// Tells the manager whether our own membership is in place. Keys are
+    /// only handed out while it is.
+    pub fn set_joined(&mut self, joined: bool) {
+        if joined && !self.joined {
+            // Whoever had our key may have dropped it when we went away.
+            if let Some(outbound) = &mut self.outbound {
+                outbound.shared_with.clear();
+            }
+        }
+        self.joined = joined;
+    }
+
+    /// Tells the manager who is in the call now. Our own membership may be
+    /// among them; it is ignored.
+    pub fn set_memberships(&mut self, memberships: &[Membership]) {
+        self.members = memberships
+            .iter()
+            .filter(|m| !(m.user_id == self.own.user_id && m.device_id() == self.own.device_id))
+            .cloned()
+            .collect();
+        // Keys of members that left are of no more use.
+        let members = &self.members;
+        self.received
+            .retain(|key| !key.delivered || members.iter().any(|m| key.is_of(m)));
+        self.deliver();
+    }
+
+    /// Takes in the content of a key message.
+    ///
+    /// Only pass messages that arrived encrypted with Olm. `sender` is the
+    /// user it came from, and `sender_device` the device if the client knows
+    /// which one it was encrypted by; the message itself only claims one.
+    pub fn receive(&mut self, sender: &str, sender_device: Option<&str>, content: &Value) {
+        if content["room_id"].as_str() != Some(&self.room_id) {
+            return;
+        }
+        let Some(device_id) = content["member"]["claimed_device_id"].as_str() else {
+            return;
+        };
+        if sender_device.is_some_and(|device| device != device_id) {
+            return;
+        }
+        // The newer names first, then what they used to be called.
+        let Some((index, key)) = [&content["media_key"], &content["keys"]]
+            .into_iter()
+            .find_map(parse_media_key)
+        else {
+            return;
+        };
+        let member_id = match [&content["member_id"], &content["member"]["id"]]
+            .into_iter()
+            .find(|id| !id.is_null())
+        {
+            Some(Value::String(id)) => id.clone(),
+            Some(_) => return,
+            None => crate::livekit::legacy_participant_identity(sender, device_id),
+        };
+
+        // A newer key under the same index takes the place of the older.
+        self.received.retain(|key| {
+            !(key.user_id == sender
+                && key.device_id == device_id
+                && key.member_id == member_id
+                && key.index == index)
+        });
+        self.received.push(Received {
+            user_id: sender.to_owned(),
+            device_id: device_id.to_owned(),
+            member_id,
+            index,
+            key,
+            delivered: false,
+        });
+        self.deliver();
+        // A key that comes before the membership it belongs to is kept, but
+        // not without bound.
+        let unmatched = self.received.iter().filter(|key| !key.delivered).count();
+        if unmatched > MAX_UNMATCHED {
+            let oldest = self.received.iter().position(|key| !key.delivered);
+            self.received
+                .remove(oldest.expect("there are unmatched keys"));
+        }
+    }
+
+    /// Queues the received keys whose member we know for the media layer.
+    fn deliver(&mut self) {
+        for key in self.received.iter_mut().filter(|key| !key.delivered) {
+            if let Some(member) = self.members.iter().find(|m| key.is_of(m)) {
+                key.delivered = true;
+                self.ready.push_back(MediaKey {
+                    user_id: key.user_id.clone(),
+                    device_id: key.device_id.clone(),
+                    livekit_identities: member.livekit_identities(),
+                    index: key.index,
+                    key: key.key.clone(),
+                    own: false,
+                });
+            }
+        }
+    }
+
+    /// What to do at `now_ms`.
+    pub fn poll(&mut self, now_ms: u64) -> Poll {
+        if let Some(key) = self.ready.pop_front() {
+            return Poll::Key(key);
+        }
+        if self.use_at.is_some_and(|at| now_ms >= at) {
+            self.use_at = None;
+            if let Some(key) = self.use_own_key() {
+                return Poll::Key(key);
+            }
+        }
+        if !self.joined || self.sending.is_some() {
+            return Poll::Wait(self.use_at);
+        }
+        if now_ms < self.retry_at {
+            let until = self
+                .use_at
+                .map_or(self.retry_at, |at| at.min(self.retry_at));
+            return Poll::Wait(Some(until));
+        }
+        if self.outbound.is_none() {
+            // Nobody has seen our media yet, so the first key is used at once.
+            self.rotate(now_ms);
+            return Poll::Key(self.use_own_key().expect("there is a key now"));
+        }
+
+        let everyone: Vec<_> = self
+            .members
+            .iter()
+            .map(|member| Recipient {
+                device: Device {
+                    user_id: member.user_id.clone(),
+                    device_id: member.device_id().to_owned(),
+                },
+                created_ts: member.created_ts,
+            })
+            .collect();
+        let outbound = self.outbound.as_ref().expect("there is a key");
+        let someone_left = outbound.shared_with.iter().any(|r| !everyone.contains(r));
+        let newcomers: Vec<_> = everyone
+            .iter()
+            .filter(|r| !outbound.shared_with.contains(r))
+            .cloned()
+            .collect();
+        let is_fresh = now_ms.saturating_sub(outbound.created_at) < self.config.rotation_grace_ms;
+
+        let recipients = if someone_left || !(newcomers.is_empty() || is_fresh) {
+            self.rotate(now_ms);
+            if everyone.is_empty() {
+                // Nobody to wait for.
+                self.use_at = Some(now_ms);
+                return self.poll(now_ms);
+            }
+            everyone
+        } else if newcomers.is_empty() {
+            return Poll::Wait(self.use_at);
+        } else {
+            newcomers
+        };
+
+        let outbound = self.outbound.as_ref().expect("there is a key");
+        let media_key = json!({ "index": outbound.index, "key": STANDARD.encode(&outbound.key) });
+        let content = json!({
+            "room_id": self.room_id,
+            "member_id": self.own_member_id,
+            "media_key": media_key,
+            // What deployed clients read instead of the two above.
+            "keys": media_key,
+            "member": { "claimed_device_id": self.own.device_id, "id": self.own_member_id },
+        });
+        let send = SendKey {
+            recipients: recipients.iter().map(|r| r.device.clone()).collect(),
+            content,
+        };
+        self.sending = Some(recipients);
+        Poll::Send(send)
+    }
+
+    /// Reports whether the key message [`poll`](Self::poll) asked for was
+    /// sent.
+    pub fn sent(&mut self, now_ms: u64, succeeded: bool) {
+        let (Some(recipients), Some(outbound)) = (self.sending.take(), &mut self.outbound) else {
+            return;
+        };
+        if !succeeded {
+            self.retry_at = now_ms + self.config.retry_ms;
+            return;
+        }
+        outbound.shared_with.extend(recipients);
+        if !outbound.in_use && self.use_at.is_none() {
+            self.use_at = Some(now_ms + self.config.use_key_delay_ms);
+        }
+    }
+
+    /// Replaces our key by a new one, which nobody has yet.
+    fn rotate(&mut self, now_ms: u64) {
+        let mut key = vec![0; KEY_LENGTH];
+        getrandom::getrandom(&mut key).expect("the system has randomness");
+        let index = self
+            .outbound
+            .as_ref()
+            .map_or(0, |o| o.index.wrapping_add(1));
+        self.outbound = Some(Outbound {
+            key,
+            index,
+            created_at: now_ms,
+            shared_with: Vec::new(),
+            in_use: false,
+        });
+        self.use_at = None;
+    }
+
+    /// Our current key for the media layer, if it does not have it yet.
+    fn use_own_key(&mut self) -> Option<MediaKey> {
+        let outbound = self.outbound.as_mut().filter(|o| !o.in_use)?;
+        outbound.in_use = true;
+        Some(MediaKey {
+            user_id: self.own.user_id.clone(),
+            device_id: self.own.device_id.clone(),
+            livekit_identities: self.own_identities.clone(),
+            index: outbound.index,
+            key: outbound.key.clone(),
+            own: true,
+        })
+    }
+}
+
+impl Received {
+    fn is_of(&self, member: &Membership) -> bool {
+        self.user_id == member.user_id
+            && self.device_id == member.device_id()
+            && self.member_id == member.member_id()
+    }
+}
+
+fn parse_media_key(media_key: &Value) -> Option<(u8, Vec<u8>)> {
+    let index = u8::try_from(media_key["index"].as_u64()?).ok()?;
+    let encoded = media_key["key"].as_str()?;
+    let standard: String = encoded
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let key = LENIENT.decode(standard).ok()?;
+    (!key.is_empty()).then_some((index, key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room_state::MemberEvent;
+
+    fn member(user: &str, device: &str, created_ts: u64) -> Membership {
+        let event = MemberEvent {
+            event_id: "$e".to_owned(),
+            sender: user.to_owned(),
+            origin_server_ts: created_ts,
+            content: json!({
+                "application": "m.call",
+                "call_id": "",
+                "device_id": device,
+                "focus_active": { "type": "livekit", "focus_selection": "multi_sfu" },
+                "foci_preferred": [{ "type": "livekit", "livekit_service_url": "https://j" }],
+            }),
+        };
+        Membership::from_event(&event).unwrap().unwrap()
+    }
+
+    fn device(user: &str, device: &str) -> Device {
+        Device {
+            user_id: user.to_owned(),
+            device_id: device.to_owned(),
+        }
+    }
+
+    fn manager() -> KeyManager {
+        let mut manager = KeyManager::new(
+            Config::default(),
+            "!room:x",
+            device("@me:x", "ME"),
+            vec!["@me:x:ME".to_owned()],
+        );
+        manager.set_joined(true);
+        manager
+    }
+
+    fn own_key(manager: &mut KeyManager, now_ms: u64) -> MediaKey {
+        match manager.poll(now_ms) {
+            Poll::Key(key) if key.own => key,
+            other => panic!("expected our own key, got {other:?}"),
+        }
+    }
+
+    fn send(manager: &mut KeyManager, now_ms: u64) -> SendKey {
+        match manager.poll(now_ms) {
+            Poll::Send(send) => send,
+            other => panic!("expected a key to send, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn does_nothing_before_we_have_joined() {
+        let mut manager = manager();
+        manager.set_joined(false);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+    }
+
+    #[test]
+    fn shares_a_fresh_key_with_those_who_join() {
+        let mut manager = manager();
+        let first = own_key(&mut manager, 0);
+        assert_eq!((first.index, first.key.len()), (0, KEY_LENGTH));
+        assert_eq!(first.livekit_identities, ["@me:x:ME"]);
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@me:x", "ME", 1)]);
+        let message = send(&mut manager, 100);
+        assert_eq!(message.recipients, [device("@a:x", "A")]);
+        let encoded = STANDARD.encode(&first.key);
+        assert_eq!(
+            message.content,
+            json!({
+                "room_id": "!room:x",
+                "member_id": "@me:x:ME",
+                "media_key": { "index": 0, "key": encoded },
+                "keys": { "index": 0, "key": encoded },
+                "member": { "claimed_device_id": "ME", "id": "@me:x:ME" },
+            })
+        );
+        assert_eq!(manager.poll(100), Poll::Wait(None));
+        manager.sent(150, true);
+        assert_eq!(manager.poll(150), Poll::Wait(None));
+
+        // Only the newcomer gets it.
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
+        assert_eq!(send(&mut manager, 200).recipients, [device("@b:x", "B")]);
+    }
+
+    #[test]
+    fn replaces_an_older_key_when_someone_joins() {
+        let mut manager = manager();
+        let first = own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        send(&mut manager, 0);
+        manager.sent(0, true);
+
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
+        let message = send(&mut manager, 20_000);
+        assert_eq!(message.recipients.len(), 2);
+        assert_eq!(message.content["media_key"]["index"], 1);
+        // The new key is used a little after it was sent.
+        manager.sent(20_100, true);
+        assert_eq!(manager.poll(20_100), Poll::Wait(Some(21_100)));
+        let second = own_key(&mut manager, 21_100);
+        assert_eq!(second.index, 1);
+        assert_ne!(second.key, first.key);
+        assert_eq!(manager.poll(21_100), Poll::Wait(None));
+    }
+
+    #[test]
+    fn replaces_the_key_when_someone_leaves() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
+        send(&mut manager, 0);
+        manager.sent(0, true);
+
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        let message = send(&mut manager, 100);
+        assert_eq!(message.recipients, [device("@a:x", "A")]);
+        assert_eq!(message.content["media_key"]["index"], 1);
+
+        // With the last one gone there is nobody to send the next key to.
+        manager.sent(100, true);
+        manager.set_memberships(&[]);
+        assert_eq!(own_key(&mut manager, 200).index, 2);
+        assert_eq!(manager.poll(200), Poll::Wait(None));
+    }
+
+    #[test]
+    fn a_device_that_comes_back_is_a_newcomer() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        send(&mut manager, 0);
+        manager.sent(0, true);
+
+        manager.set_memberships(&[member("@a:x", "A", 50)]);
+        let message = send(&mut manager, 100);
+        assert_eq!(message.content["media_key"]["index"], 1);
+    }
+
+    #[test]
+    fn tries_again_when_sending_fails() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        send(&mut manager, 0);
+        manager.sent(10, false);
+        assert_eq!(manager.poll(10), Poll::Wait(Some(3_010)));
+        assert_eq!(send(&mut manager, 3_010).recipients, [device("@a:x", "A")]);
+    }
+
+    #[test]
+    fn hands_over_received_keys_once_their_member_is_known() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        let content = json!({
+            "room_id": "!room:x",
+            "keys": { "index": 3, "key": "AQID" },
+            "member": { "claimed_device_id": "A" },
+        });
+        manager.receive("@a:x", Some("A"), &content);
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        let Poll::Key(key) = manager.poll(0) else {
+            panic!("expected the key");
+        };
+        assert_eq!(
+            (key.user_id.as_str(), key.device_id.as_str()),
+            ("@a:x", "A")
+        );
+        assert_eq!(
+            (key.index, key.key.as_slice(), key.own),
+            (3, &[1, 2, 3][..], false)
+        );
+        assert_eq!(key.livekit_identities, ["@a:x:A"]);
+        // Only once.
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        assert!(matches!(manager.poll(0), Poll::Send(_)));
+    }
+
+    #[test]
+    fn ignores_keys_that_do_not_add_up() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        send(&mut manager, 0);
+        let good = json!({
+            "room_id": "!room:x",
+            "member_id": "@a:x:A",
+            "media_key": { "index": 0, "key": "AQID" },
+            "member": { "claimed_device_id": "A" },
+        });
+        let with = |pointer: &str, value: Value| {
+            let mut content = good.clone();
+            *content.pointer_mut(pointer).unwrap() = value;
+            content
+        };
+
+        manager.receive("@a:x", Some("A"), &with("/room_id", json!("!other:x")));
+        manager.receive("@a:x", Some("A"), &with("/media_key/index", json!(256)));
+        manager.receive("@a:x", Some("A"), &with("/media_key/key", json!("")));
+        manager.receive("@a:x", Some("A"), &with("/member_id", json!(5)));
+        manager.receive("@a:x", Some("A"), &with("/member", json!({})));
+        // Encrypted by another device than the one it claims to be from.
+        manager.receive("@a:x", Some("B"), &good);
+        // From another user than the member it names.
+        manager.receive("@b:x", None, &good);
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+
+        manager.receive("@a:x", None, &good);
+        assert!(matches!(manager.poll(0), Poll::Key(_)));
+    }
+}

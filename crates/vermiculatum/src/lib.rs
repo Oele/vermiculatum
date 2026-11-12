@@ -10,14 +10,14 @@
 //! ([`room_state`]), which is the one deployed clients understand, and reading
 //! who else is in it.
 
-mod call;
 mod client;
+pub mod keys;
 pub mod livekit;
 pub mod room_state;
 mod slot;
 mod transport;
+pub mod upkeep;
 
-pub use call::{Error, JoinOptions, RoomCall};
-pub use client::MatrixClient;
+pub use client::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient};
 pub use slot::Slot;
 pub use transport::Transport;
