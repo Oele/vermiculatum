@@ -36,7 +36,9 @@ pub struct Config {
     pub retry_ms: u64,
     /// How often to try a request again before giving up on it.
     pub max_retries: u32,
-    /// What kind of call this is meant to be: `audio` or `video`.
+    /// What kind of call this is meant to be: `audio` or `video`, the
+    /// latter unless said otherwise. Other clients go by this to decide how
+    /// to present the call.
     pub intent: Option<String>,
 }
 
@@ -50,7 +52,7 @@ impl Default for Config {
             restart_timeout_ms: 2_000,
             retry_ms: 3_000,
             max_retries: 10,
-            intent: None,
+            intent: Some("video".to_owned()),
         }
     }
 }
