@@ -1,0 +1,21 @@
+[package]
+name = "vermiculatum-matrix-sdk"
+description = "Lets vermiculatum signal calls through matrix-rust-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+matrix-sdk = { version = "0.19.1", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vermiculatum = { path = "../vermiculatum", version = "0.1.0" }
+
+[dev-dependencies]
+matrix-sdk = { version = "0.19.1", default-features = false, features = ["rustls-aws-lc-rs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
