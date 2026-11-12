@@ -10,6 +10,8 @@ such as LiveKit's.
 - `crates/vermiculatum` is the core. It has no Matrix SDK inside: it talks to
   "a Matrix client" through a small trait, and builds natively and for
   `wasm32-unknown-unknown`.
+- `crates/vermiculatum-matrix-sdk` connects the core to matrix-rust-sdk. Its
+  `call` example joins the call of a room and leaves again.
 
 ## Status
 
