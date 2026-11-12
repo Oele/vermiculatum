@@ -22,9 +22,9 @@ use matrix_sdk::ruma::events::{False, StateEventType};
 use serde::Deserialize;
 use serde_json::Value;
 use vermiculatum::call::{self, Config, Events, Handle, Runtime};
-use vermiculatum::livekit::{self, TokenRequest};
+use vermiculatum::livekit::{self, LivekitTransport, TokenRequest};
 use vermiculatum::room_state::{self, MemberEvent, Membership};
-use vermiculatum::{MatrixClient, Slot, Transport, keys};
+use vermiculatum::{ClientError, ErrorKind, MatrixClient, Slot, Transport, keys};
 
 pub use client::{Error, SdkClient};
 pub use matrix_sdk_base::crypto::CollectStrategy;
@@ -101,14 +101,33 @@ impl Call {
             self.client.user_id(),
             self.client.device_id(),
         );
-        let Some(request) = request else {
-            return Ok(None);
+        // The homeserver is the one to ask. Where it does not hand out
+        // tokens, or the member does not say where its SFU is, there may
+        // still be a token service from before homeservers did.
+        let refusal = match request {
+            Some(request) => match self.client.livekit_token(&request).await {
+                Ok(jwt) => {
+                    let url = request.url;
+                    return Ok(Some(SfuAccess { url, jwt }));
+                }
+                Err(error) if error.kind() == ErrorKind::Unsupported => Some(error),
+                Err(error) => return Err(error),
+            },
+            None => None,
         };
-        let jwt = self.client.livekit_token(&request).await?;
-        Ok(Some(SfuAccess {
-            url: request.url,
-            jwt,
-        }))
+        let service_url = LivekitTransport::from_transport(transport)
+            .and_then(|livekit| livekit.service_url.map(ToOwned::to_owned));
+        match (service_url, refusal) {
+            (Some(service_url), _) => {
+                let (url, jwt) = self
+                    .client
+                    .legacy_livekit_token(&service_url, &self.room_id)
+                    .await?;
+                Ok(Some(SfuAccess { url, jwt }))
+            }
+            (None, Some(refusal)) => Err(refusal),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Leaves the call, and tells how it ended.

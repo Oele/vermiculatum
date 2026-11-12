@@ -10,7 +10,7 @@ use matrix_sdk_base::crypto::CollectStrategy;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
-use vermiculatum::livekit::TokenRequest;
+use vermiculatum::livekit::{self, TokenRequest};
 use vermiculatum::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient, Transport};
 
 /// Why a request of the bridge failed.
@@ -184,25 +184,7 @@ impl SdkClient {
                 .header("content-type", "application/json")
                 .body(serde_json::to_vec(body)?);
         }
-        let response = request.send().await?;
-        let status = response.status();
-        let retry_after_s = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
-        let body = response.bytes().await?;
-        if status.is_success() {
-            return Ok(serde_json::from_slice(&body)?);
-        }
-        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-        Err(Error::Refused {
-            status,
-            errcode: body["errcode"].as_str().unwrap_or_default().to_owned(),
-            message: body["error"].as_str().unwrap_or_default().to_owned(),
-            retry_after_ms: retry_after_s
-                .map(|seconds| seconds * 1000)
-                .or_else(|| body["retry_after_ms"].as_u64()),
-        })
+        answer(request.send().await?).await
     }
 
     /// Tries a delayed event request in each of the ways homeservers have
@@ -231,6 +213,41 @@ impl SdkClient {
             debug!(generation, "falling back to older delayed event endpoints");
             self.delayed_events_generation
                 .store(generation, Ordering::Relaxed);
+        }
+    }
+
+    /// Gets into an SFU through the standalone token service of a
+    /// transport: see [`livekit::legacy_token_request`]. Returns the URL of
+    /// the SFU and the token.
+    pub(crate) async fn legacy_livekit_token(
+        &self,
+        service_url: &str,
+        room_id: &str,
+    ) -> Result<(String, String), Error> {
+        let path = format!(
+            "/_matrix/client/v3/user/{}/openid/request_token",
+            encode(&self.user_id)
+        );
+        let openid_token = self
+            .request(Method::POST, &path, &[], Some(&json!({})))
+            .await?;
+        let body = livekit::legacy_token_request(room_id, &self.device_id, &openid_token);
+        let url = format!("{}/sfu/get", service_url.trim_end_matches('/'));
+        let request = self
+            .client
+            .http_client()
+            .post(url)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body)?);
+        let answer = answer(request.send().await?).await?;
+        match (answer["url"].as_str(), answer["jwt"].as_str()) {
+            (Some(url), Some(jwt)) => Ok((url.to_owned(), jwt.to_owned())),
+            _ => Err(Error::Refused {
+                status: StatusCode::OK,
+                errcode: String::new(),
+                message: "the token service gave no URL and token".to_owned(),
+                retry_after_ms: None,
+            }),
         }
     }
 
@@ -466,6 +483,28 @@ impl MatrixClient for SdkClient {
         }
         Ok(())
     }
+}
+
+/// Reads the answer to a request: its JSON, or how it was refused.
+async fn answer(response: reqwest::Response) -> Result<Value, Error> {
+    let status = response.status();
+    let retry_after_s = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    let body = response.bytes().await?;
+    if status.is_success() {
+        return Ok(serde_json::from_slice(&body)?);
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    Err(Error::Refused {
+        status,
+        errcode: body["errcode"].as_str().unwrap_or_default().to_owned(),
+        message: body["error"].as_str().unwrap_or_default().to_owned(),
+        retry_after_ms: retry_after_s
+            .map(|seconds| seconds * 1000)
+            .or_else(|| body["retry_after_ms"].as_u64()),
+    })
 }
 
 /// Percent-encodes a path segment.

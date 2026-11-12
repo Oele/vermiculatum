@@ -1,0 +1,20 @@
+[package]
+name = "livekit-call"
+description = "A call with media: vermiculatum for the Matrix side, LiveKit's SDK for the rest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a member of the workspace: LiveKit's SDK brings all of WebRTC along,
+# which the crates themselves have no business with.
+[workspace]
+
+[dependencies]
+futures-util = "0.3"
+livekit = { version = "0.10.1", features = ["rustls-tls-native-roots"] }
+matrix-sdk = { version = "0.19.1", default-features = false, features = ["e2e-encryption", "rustls-aws-lc-rs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+vermiculatum = { path = "../../crates/vermiculatum" }
+vermiculatum-matrix-sdk = { path = "../../crates/vermiculatum-matrix-sdk" }

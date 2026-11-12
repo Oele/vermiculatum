@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{Slot, Transport};
@@ -103,6 +104,21 @@ impl TokenRequest {
             server_name: server_name.filter(|server| Some(server) != server_of(user_id).as_ref()),
         })
     }
+}
+
+/// What to ask a standalone token service for, the way of getting into an
+/// SFU from before homeservers handed out tokens: the body to `POST` to
+/// `sfu/get` under the transport's `livekit_service_url`. The answer has the
+/// `url` of the SFU and the `jwt` that lets us in.
+///
+/// `openid_token` is what the homeserver's `openid/request_token` gave, by
+/// which the service checks who we are.
+pub fn legacy_token_request(room_id: &str, device_id: &str, openid_token: &Value) -> Value {
+    serde_json::json!({
+        "room": room_id,
+        "device_id": device_id,
+        "openid_token": openid_token,
+    })
 }
 
 /// Picks the LiveKit transport to use out of a list: the first of the MSC's
