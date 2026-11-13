@@ -276,7 +276,14 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         let identities = livekit::identities(&transports, &own.user_id, &own.device_id, &member_id);
         let keys = config.keys.map(|config| {
             let room_id = self.room_id.clone();
-            KeyManager::new(config, room_id, own.clone(), member_id.clone(), identities)
+            KeyManager::new(
+                config,
+                room_id,
+                self.slot.clone(),
+                own.clone(),
+                member_id.clone(),
+                identities,
+            )
         });
         let announcement = config
             .notify

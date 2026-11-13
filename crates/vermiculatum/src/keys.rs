@@ -20,8 +20,8 @@ use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use serde_json::{Value, json};
 
-use crate::Member;
 use crate::client::Device;
+use crate::{Member, Slot};
 
 /// The type of the to-device message that carries a key.
 pub const EVENT_TYPE: &str = "io.element.call.encryption_keys";
@@ -146,6 +146,7 @@ struct Received {
 pub struct KeyManager {
     config: Config,
     room_id: String,
+    slot: Slot,
     own: Device,
     own_member_id: String,
     own_identities: Vec<String>,
@@ -170,6 +171,7 @@ impl KeyManager {
     pub fn new(
         config: Config,
         room_id: impl Into<String>,
+        slot: Slot,
         own: Device,
         own_member_id: String,
         own_identities: Vec<String>,
@@ -177,6 +179,7 @@ impl KeyManager {
         Self {
             config,
             room_id: room_id.into(),
+            slot,
             own,
             own_member_id,
             own_identities,
@@ -374,6 +377,14 @@ impl KeyManager {
             // What deployed clients read instead of the two above.
             "keys": media_key,
             "member": { "claimed_device_id": self.own.device_id, "id": self.own_member_id },
+            // Not in the reference client's messages, but in those of
+            // others, which do not take a key without.
+            "session": {
+                "application": self.slot.application,
+                "call_id": self.slot.id,
+                "scope": "m.room",
+            },
+            "sent_ts": now_ms,
         });
         let send = SendKey {
             recipients: recipients.iter().map(|r| r.device.clone()).collect(),
@@ -501,6 +512,7 @@ mod tests {
         let mut manager = KeyManager::new(
             Config::default(),
             "!room:x",
+            crate::Slot::room_call(),
             device("@me:x", "ME"),
             "@me:x:ME".to_owned(),
             vec!["@me:x:ME".to_owned()],
@@ -551,6 +563,8 @@ mod tests {
                 "media_key": { "index": 0, "key": encoded },
                 "keys": { "index": 0, "key": encoded },
                 "member": { "claimed_device_id": "ME", "id": "@me:x:ME" },
+                "session": { "application": "m.call", "call_id": "", "scope": "m.room" },
+                "sent_ts": 100,
             })
         );
         assert_eq!(manager.poll(100), Poll::Wait(None));
