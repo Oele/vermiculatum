@@ -37,6 +37,19 @@ pub trait MatrixClient {
         content: Value,
     ) -> impl Future<Output = Result<String, Self::Error>>;
 
+    /// Sends an ordinary event to a room that stays sticky for
+    /// `sticky_duration_ms` (MSC4354), encrypted if the room is, and returns
+    /// its event ID. On a homeserver without sticky events this must fail
+    /// as [`ErrorKind::Unsupported`] rather than send an event that is not
+    /// sticky.
+    fn send_sticky_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        sticky_duration_ms: u64,
+        content: Value,
+    ) -> impl Future<Output = Result<String, Self::Error>>;
+
     /// The transports the user's homeserver offers, in its order of
     /// preference. Empty if it offers none.
     fn rtc_transports(&self) -> impl Future<Output = Result<Vec<Transport>, Self::Error>>;
@@ -57,6 +70,19 @@ pub trait MatrixClient {
         room_id: &str,
         event_type: &str,
         state_key: &str,
+        delay_ms: u64,
+        content: Value,
+        transaction_id: &str,
+    ) -> impl Future<Output = Result<String, Self::Error>>;
+
+    /// The same for an ordinary event that is to be sticky for
+    /// `sticky_duration_ms` once it is sent (MSC4354), encrypted if the room
+    /// is.
+    fn schedule_delayed_sticky_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        sticky_duration_ms: u64,
         delay_ms: u64,
         content: Value,
         transaction_id: &str,

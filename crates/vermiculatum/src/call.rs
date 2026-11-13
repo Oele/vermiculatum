@@ -19,9 +19,10 @@ use tracing::{debug, warn};
 use crate::client::{ClientError, Device, ErrorKind, MatrixClient};
 use crate::keys::{self, KeyManager, MediaKey};
 use crate::notification::{self, Notification};
-use crate::room_state::{self, MemberEvent, Membership};
+use crate::room_state::{self, MemberEvent};
+use crate::sticky::{self, Roster, StickyEvent};
 use crate::upkeep::{self, Request, Response, Status, Upkeep};
-use crate::{Slot, Transport, livekit};
+use crate::{Format, Member, Slot, Transport, livekit};
 
 /// A clock and a timer, which this crate does not have of its own so that it
 /// runs anywhere.
@@ -39,6 +40,9 @@ pub struct Config {
     /// The transports to publish on. When empty, the ones the homeserver
     /// offers are used.
     pub transports: Vec<Transport>,
+    /// The format to send our membership in. Those of the others are read
+    /// in both, whichever this is.
+    pub membership: Format,
     /// How to keep our membership.
     pub upkeep: upkeep::Config,
     /// Whether to tell the room when we are the one to start the call, and
@@ -56,7 +60,7 @@ pub enum Event {
     Status(Status),
     /// The devices in the call are now these, longest in the call first. Our
     /// own is among them once others can see it.
-    Members(Vec<Membership>),
+    Members(Vec<Member>),
     /// A key for the media layer.
     Key(MediaKey),
 }
@@ -85,6 +89,8 @@ pub enum Error<E: ClientError> {
 
 enum Input {
     RoomState(Vec<MemberEvent>),
+    Sticky(Vec<StickyEvent>),
+    Redacted(String),
     KeyMessage {
         sender: String,
         sender_device: Option<String>,
@@ -98,14 +104,37 @@ enum Input {
 #[derive(Clone, Debug)]
 pub struct Handle {
     inputs: UnboundedSender<Input>,
+    member_id: String,
 }
 
 impl Handle {
+    /// The id our own membership goes by, which is what to ask a token for
+    /// an SFU with: see [`livekit::TokenRequest`].
+    pub fn member_id(&self) -> &str {
+        &self.member_id
+    }
+
     /// Tells the call what membership events ([`room_state::EVENT_TYPE`])
     /// are in the state of the room. Call this at the start and whenever one
     /// of them changes, with all of them.
     pub fn room_state(&self, events: Vec<MemberEvent>) {
         self.send(Input::RoomState(events));
+    }
+
+    /// Hands the call sticky membership events ([`sticky::EVENT_TYPE`] or
+    /// [`sticky::STABLE_EVENT_TYPE`]) of the room as they come in, from the
+    /// timeline or from the sticky section of a sync, decrypted if they
+    /// were encrypted. Once is enough for each, more does no harm, and the
+    /// order does not matter. Leave out those of users who are not in the
+    /// room.
+    pub fn sticky_events(&self, events: Vec<StickyEvent>) {
+        self.send(Input::Sticky(events));
+    }
+
+    /// Tells the call that an event of the room was redacted, which ends a
+    /// sticky membership it carried. Events of other kinds are ignored.
+    pub fn redacted(&self, event_id: &str) {
+        self.send(Input::Redacted(event_id.to_owned()));
     }
 
     /// Hands the call the content of a to-device message of type
@@ -152,7 +181,18 @@ pub fn start<C: MatrixClient, R: Runtime>(
 ) {
     let (inputs, input_receiver) = unbounded();
     let (event_sender, events) = unbounded();
+    let member_id = match config.membership {
+        Format::RoomState => {
+            livekit::legacy_participant_identity(client.user_id(), client.device_id())
+        }
+        Format::Sticky => sticky::new_member_id(),
+    };
+    let handle = Handle {
+        inputs,
+        member_id: member_id.clone(),
+    };
     let call = Call {
+        member_id,
         state_key: room_state::state_key(
             client.user_id(),
             client.device_id(),
@@ -166,7 +206,40 @@ pub fn start<C: MatrixClient, R: Runtime>(
         events: event_sender,
         request_timeout_ms: config.upkeep.request_timeout_ms,
     };
-    (Handle { inputs }, events, call.run(config, input_receiver))
+    (handle, events, call.run(config, input_receiver))
+}
+
+/// The answer to a membership request, and the ID and content of the
+/// sticky event it sent if it sent one.
+type Performed = (Response, Option<(String, Value)>);
+
+/// Our own device in the call.
+struct Own {
+    device: Device,
+    member_id: String,
+}
+
+impl Own {
+    /// The sticky event we just sent, as far as we know it. It counts at
+    /// once: the homeserver may hand it back late, or only to others.
+    fn sent(&self, (event_id, content): (String, Value), now_ms: u64) -> StickyEvent {
+        StickyEvent {
+            event_id,
+            sender: self.device.user_id.clone(),
+            origin_server_ts: now_ms,
+            sticky_duration_ms: sticky::MAX_STICKY_MS,
+            sticky_until: now_ms + sticky::MAX_STICKY_MS,
+            content,
+        }
+    }
+
+    /// Whether a member is our own membership in the format we send.
+    fn is(&self, member: &Member, format: Format) -> bool {
+        member.format == format
+            && member.user_id == self.device.user_id
+            && member.device_id == self.device.device_id
+            && (format == Format::RoomState || member.member_id == self.member_id)
+    }
 }
 
 struct Call<C, R> {
@@ -175,6 +248,7 @@ struct Call<C, R> {
     room_id: String,
     slot: Slot,
     state_key: String,
+    member_id: String,
     events: UnboundedSender<Event>,
     request_timeout_ms: u64,
 }
@@ -198,21 +272,31 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             user_id: self.client.user_id().to_owned(),
             device_id: self.client.device_id().to_owned(),
         };
-        let member_id = livekit::legacy_participant_identity(&own.user_id, &own.device_id);
+        let member_id = self.member_id.clone();
         let identities = livekit::identities(&transports, &own.user_id, &own.device_id, &member_id);
-        let keys = config
-            .keys
-            .map(|config| KeyManager::new(config, self.room_id.clone(), own.clone(), identities));
+        let keys = config.keys.map(|config| {
+            let room_id = self.room_id.clone();
+            KeyManager::new(config, room_id, own.clone(), member_id.clone(), identities)
+        });
         let announcement = config
             .notify
             .map(|kind| (kind, config.upkeep.intent.clone()));
-        let upkeep = Upkeep::new(
-            config.upkeep,
+        let (user_id, device_id, slot) = (
             own.user_id.clone(),
             own.device_id.clone(),
             self.slot.clone(),
-            transports,
         );
+        let upkeep = match config.membership {
+            Format::RoomState => Upkeep::new(config.upkeep, user_id, device_id, slot, transports),
+            Format::Sticky => {
+                let config = config.upkeep;
+                Upkeep::sticky(config, user_id, device_id, &*member_id, slot, transports)
+            }
+        };
+        let own = Own {
+            device: own,
+            member_id,
+        };
         self.drive(upkeep, keys, announcement, &own, inputs).await
     }
 
@@ -221,9 +305,11 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         mut upkeep: Upkeep,
         mut keys: Option<KeyManager>,
         mut announcement: Option<(notification::Kind, Option<String>)>,
-        own: &Device,
+        own: &Own,
         mut inputs: UnboundedReceiver<Input>,
     ) -> Result<(), Error<C::Error>> {
+        let format = upkeep.format();
+        let mut roster = Roster::default();
         let mut room_state = Vec::new();
         let mut members = Vec::new();
         let mut status = None;
@@ -234,7 +320,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             let now_ms = self.runtime.now_ms();
 
             // Memberships lapse by themselves, so look at them every time.
-            let current = room_state::memberships(&room_state, &self.slot, now_ms);
+            let current = self.members(&mut roster, &room_state, now_ms);
             if current != members {
                 members = current;
                 if let Some(keys) = &mut keys {
@@ -242,9 +328,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 }
                 self.emit(Event::Members(members.clone()));
             }
-            let ours = members
-                .iter()
-                .find(|m| m.user_id == own.user_id && m.device_id() == own.device_id);
+            let ours = members.iter().find(|m| own.is(m, format));
             match ours {
                 Some(ours) => upkeep.own_membership_seen(&ours.event_id, ours.created_ts),
                 None => upkeep.own_membership_missing(),
@@ -264,13 +348,13 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     notification_request.set(self.notify(content).fuse());
                 }
             }
-            let mut wake_at = members.iter().map(Membership::expires_ts).min();
+            let mut wake_at = members.iter().map(|member| member.expires_ts).min();
             let mut wake_by = |at: Option<u64>| wake_at = wake_at.min(at).or(wake_at).or(at);
 
             match upkeep.poll(now_ms) {
                 upkeep::Poll::Request(request) => {
                     debug!(?request, "membership request");
-                    upkeep_request.set(self.perform(request).fuse());
+                    upkeep_request.set(self.perform(request, format).fuse());
                 }
                 upkeep::Poll::Wait(until) => wake_by(until),
                 upkeep::Poll::Finished => {}
@@ -287,18 +371,10 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
 
             if let Some(keys) = &mut keys {
                 keys.set_joined(upkeep.is_joined());
-                loop {
-                    match keys.poll(now_ms) {
-                        keys::Poll::Key(key) => self.emit(Event::Key(key)),
-                        keys::Poll::Send(send) => {
-                            debug!(recipients = ?send.recipients, "sending our media key");
-                            key_request.set(self.send_key(send).fuse());
-                        }
-                        keys::Poll::Wait(until) => {
-                            wake_by(until);
-                            break;
-                        }
-                    }
+                let send = self.poll_keys(keys, now_ms, &mut wake_by);
+                if let Some(send) = send {
+                    debug!(recipients = ?send.recipients, "sending our media key");
+                    key_request.set(self.send_key(send).fuse());
                 }
             }
 
@@ -309,7 +385,14 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 }
             };
             select_biased! {
-                outcome = upkeep_request => upkeep.handle(self.runtime.now_ms(), outcome),
+                outcome = upkeep_request => {
+                    let now_ms = self.runtime.now_ms();
+                    let outcome = outcome.map(|(response, sent)| {
+                        roster.extend(sent.map(|sent| own.sent(sent, now_ms)));
+                        response
+                    });
+                    upkeep.handle(now_ms, outcome);
+                }
                 undelivered = key_request => {
                     if let Some(keys) = &mut keys {
                         keys.sent(self.runtime.now_ms(), undelivered.as_deref());
@@ -318,6 +401,8 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 () = notification_request => {}
                 input = inputs.next() => match input {
                     Some(Input::RoomState(events)) => room_state = events,
+                    Some(Input::Sticky(events)) => roster.extend(events),
+                    Some(Input::Redacted(event_id)) => roster.redact(&event_id),
                     Some(Input::KeyMessage { sender, sender_device, content }) => {
                         if let Some(keys) = &mut keys {
                             keys.receive(&sender, sender_device.as_deref(), &content);
@@ -326,6 +411,44 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     Some(Input::Leave) | None => upkeep.leave(),
                 },
                 () = sleep.fuse() => {}
+            }
+        }
+    }
+
+    /// The devices in the call at `now_ms`, longest in the call first. A
+    /// device with a membership in both formats counts by its sticky one.
+    fn members(&self, roster: &mut Roster, room_state: &[MemberEvent], now_ms: u64) -> Vec<Member> {
+        let mut members = roster.members(&self.slot, now_ms);
+        let in_state = room_state::memberships(room_state, &self.slot, now_ms);
+        let sticky = members.len();
+        for member in in_state.into_iter().map(Member::from) {
+            let same = |m: &Member| m.user_id == member.user_id && m.device_id == member.device_id;
+            if !members[..sticky].iter().any(same) {
+                members.push(member);
+            }
+        }
+        members.sort_by(|a, b| (a.created_ts, &a.event_id).cmp(&(b.created_ts, &b.event_id)));
+        members
+    }
+
+    /// Hands the application the keys that are ready. Returns the key
+    /// message to send, if there is one, and says through `wake_by` when to
+    /// look again.
+    fn poll_keys(
+        &self,
+        keys: &mut KeyManager,
+        now_ms: u64,
+        mut wake_by: impl FnMut(Option<u64>),
+    ) -> Option<keys::SendKey> {
+        let mut to_send = None;
+        loop {
+            match keys.poll(now_ms) {
+                keys::Poll::Key(key) => self.emit(Event::Key(key)),
+                keys::Poll::Send(send) => to_send = Some(send),
+                keys::Poll::Wait(until) => {
+                    wake_by(until);
+                    return to_send;
+                }
             }
         }
     }
@@ -346,7 +469,13 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         }
     }
 
-    async fn perform(&self, request: Request) -> Result<Response, ErrorKind> {
+    /// Carries out a membership request. With the answer comes the sticky
+    /// event that it put in the room, if it did.
+    async fn perform(&self, request: Request, format: Format) -> Result<Performed, ErrorKind> {
+        let sent = match (&request, format) {
+            (Request::SendMembership { content }, Format::Sticky) => Some(content.clone()),
+            _ => None,
+        };
         let timeout_ms = match &request {
             Request::UpdateDelayedLeave {
                 timeout_ms: Some(timeout_ms),
@@ -354,7 +483,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             } => *timeout_ms,
             _ => self.request_timeout_ms,
         };
-        let answer = pin!(self.request(request));
+        let answer = pin!(self.request(request, format));
         let timeout = pin!(self.runtime.sleep(timeout_ms));
         let outcome = match select(answer, timeout).await {
             Either::Left((outcome, _)) => outcome,
@@ -363,30 +492,58 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 return Err(ErrorKind::Transient);
             }
         };
-        outcome.map_err(|error| {
-            let kind = error.kind();
-            debug!(%error, ?kind, "membership request failed");
-            kind
-        })
+        match outcome {
+            Ok(response) => {
+                let sent = match (&response, sent) {
+                    (Response::Sent { event_id }, Some(content)) => {
+                        Some((event_id.clone(), content))
+                    }
+                    _ => None,
+                };
+                Ok((response, sent))
+            }
+            Err(error) => {
+                let kind = error.kind();
+                debug!(%error, ?kind, "membership request failed");
+                Err(kind)
+            }
+        }
     }
 
-    async fn request(&self, request: Request) -> Result<Response, C::Error> {
+    async fn request(&self, request: Request, format: Format) -> Result<Response, C::Error> {
+        let room_id = &self.room_id;
         match request {
             Request::ScheduleDelayedLeave {
+                content,
                 delay_ms,
                 transaction_id,
-            } => self
-                .client
-                .schedule_delayed_state_event(
-                    &self.room_id,
-                    room_state::EVENT_TYPE,
-                    &self.state_key,
-                    delay_ms,
-                    Value::Object(serde_json::Map::new()),
-                    &transaction_id,
-                )
-                .await
-                .map(|delay_id| Response::Scheduled { delay_id }),
+            } => match format {
+                Format::RoomState => {
+                    self.client
+                        .schedule_delayed_state_event(
+                            room_id,
+                            room_state::EVENT_TYPE,
+                            &self.state_key,
+                            delay_ms,
+                            content,
+                            &transaction_id,
+                        )
+                        .await
+                }
+                Format::Sticky => {
+                    self.client
+                        .schedule_delayed_sticky_event(
+                            room_id,
+                            sticky::EVENT_TYPE,
+                            sticky::MAX_STICKY_MS,
+                            delay_ms,
+                            content,
+                            &transaction_id,
+                        )
+                        .await
+                }
+            }
+            .map(|delay_id| Response::Scheduled { delay_id }),
             Request::UpdateDelayedLeave {
                 delay_id, action, ..
             } => self
@@ -394,16 +551,24 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 .update_delayed_event(&delay_id, action)
                 .await
                 .map(|()| Response::Done),
-            Request::SendMembership { content } => self
-                .client
-                .send_state_event(
-                    &self.room_id,
-                    room_state::EVENT_TYPE,
-                    &self.state_key,
-                    content,
-                )
-                .await
-                .map(|event_id| Response::Sent { event_id }),
+            Request::SendMembership { content } => match format {
+                Format::RoomState => {
+                    self.client
+                        .send_state_event(room_id, room_state::EVENT_TYPE, &self.state_key, content)
+                        .await
+                }
+                Format::Sticky => {
+                    self.client
+                        .send_sticky_event(
+                            room_id,
+                            sticky::EVENT_TYPE,
+                            sticky::MAX_STICKY_MS,
+                            content,
+                        )
+                        .await
+                }
+            }
+            .map(|event_id| Response::Sent { event_id }),
         }
     }
 

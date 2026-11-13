@@ -18,14 +18,19 @@ use matrix_sdk::deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedSta
 use matrix_sdk::event_handler::{EventHandlerDropGuard, HandlerKind, SyncEvent};
 use matrix_sdk::executor::{JoinHandle, spawn};
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
+use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
 use matrix_sdk::ruma::events::{False, StateEventType};
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, UserId};
 use serde::Deserialize;
 use serde_json::Value;
+use tracing::debug;
 use vermiculatum::call::{self, Config, Events, Handle, Runtime};
 use vermiculatum::livekit::{self, LivekitTransport, TokenRequest};
-use vermiculatum::room_state::{self, MemberEvent, Membership};
-use vermiculatum::{ClientError, ErrorKind, MatrixClient, Slot, Transport, keys};
+use vermiculatum::room_state::{self, MemberEvent};
+use vermiculatum::sticky::{self, StickyEvent};
+use vermiculatum::{ClientError, ErrorKind, MatrixClient, Member, Slot, Transport, keys};
+
+pub use vermiculatum::Format;
 
 pub use client::{Error, SdkClient};
 pub use matrix_sdk_base::crypto::CollectStrategy;
@@ -60,7 +65,7 @@ pub struct Call {
     handle: Handle,
     events: Events,
     task: JoinHandle<Result<(), CallError>>,
-    _handlers: [EventHandlerDropGuard; 3],
+    _handlers: Vec<EventHandlerDropGuard>,
 }
 
 impl Call {
@@ -82,7 +87,7 @@ impl Call {
     ///
     /// Members of one homeserver are usually on the same SFU, which takes
     /// one connection for all of them: compare the URLs.
-    pub async fn sfu_of(&self, member: &Membership) -> Result<Option<SfuAccess>, Error> {
+    pub async fn sfu_of(&self, member: &Member) -> Result<Option<SfuAccess>, Error> {
         match member.transport() {
             Some(transport) => self.access(transport, &member.user_id).await,
             None => Ok(None),
@@ -100,7 +105,7 @@ impl Call {
             &self.room_id,
             &self.slot,
             self.client.user_id(),
-            self.client.device_id(),
+            self.handle.member_id(),
         );
         // The homeserver is the one to ask. Where it does not hand out
         // tokens, or the member does not say where its SFU is, there may
@@ -185,6 +190,105 @@ impl SyncMemberEvent {
     }
 }
 
+/// A sticky membership event as sync delivers it, in the timeline or in the
+/// section of its own.
+#[derive(Deserialize)]
+struct SyncStickyEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    event_id: String,
+    sender: String,
+    origin_server_ts: u64,
+    content: Value,
+    #[serde(default, alias = "msc4354_sticky")]
+    sticky: Option<StickyInfo>,
+    #[serde(default)]
+    unsigned: StickyUnsigned,
+}
+
+#[derive(Deserialize)]
+struct StickyInfo {
+    duration_ms: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct StickyUnsigned {
+    #[serde(default, alias = "msc4354_sticky_duration_ttl_ms")]
+    sticky_duration_remaining_ms: Option<u64>,
+}
+
+/// The event under the name it has until MSC4143 is part of the spec.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct UnstableSticky(SyncStickyEvent);
+
+impl SyncEvent for UnstableSticky {
+    const KIND: HandlerKind = HandlerKind::MessageLike;
+    const TYPE: Option<&'static str> = Some(sticky::EVENT_TYPE);
+    type IsPrefix = False;
+}
+
+/// The event under the name it has after.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct StableSticky(SyncStickyEvent);
+
+impl SyncEvent for StableSticky {
+    const KIND: HandlerKind = HandlerKind::MessageLike;
+    const TYPE: Option<&'static str> = Some(sticky::STABLE_EVENT_TYPE);
+    type IsPrefix = False;
+}
+
+impl SyncStickyEvent {
+    /// The event for the call, if it is a membership that is sticky still.
+    fn into_sticky(self, now_ms: u64) -> Option<StickyEvent> {
+        if self.kind != sticky::EVENT_TYPE && self.kind != sticky::STABLE_EVENT_TYPE {
+            return None;
+        }
+        let duration_ms = self.sticky?.duration_ms;
+        // What the homeserver says is left of it counts. Where it does not
+        // say, go by the event itself, which cannot have started later
+        // than now.
+        let sticky_until = match self.unsigned.sticky_duration_remaining_ms {
+            Some(remaining_ms) => now_ms.saturating_add(remaining_ms),
+            None => self
+                .origin_server_ts
+                .min(now_ms)
+                .saturating_add(duration_ms.min(sticky::MAX_STICKY_MS)),
+        };
+        (sticky_until > now_ms).then_some(StickyEvent {
+            event_id: self.event_id,
+            sender: self.sender,
+            origin_server_ts: self.origin_server_ts,
+            sticky_duration_ms: duration_ms,
+            sticky_until,
+            content: self.content,
+        })
+    }
+}
+
+/// Whether a user is known not to be in a room anymore. Not knowing a
+/// member is no sign of anything: the client may just not have loaded it.
+async fn has_left(room: &Room, user_id: &str) -> bool {
+    match <&UserId>::try_from(user_id) {
+        Ok(user_id) => matches!(
+            room.get_member_no_sync(user_id).await,
+            Ok(Some(member)) if *member.membership() != MembershipState::Join
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Hands a call a sticky membership event that sync brought.
+async fn feed_sticky(room: &Room, handle: &Handle, event: SyncStickyEvent) {
+    let Some(event) = event.into_sticky(SdkRuntime.now_ms()) else {
+        return;
+    };
+    if !has_left(room, &event.sender).await {
+        handle.sticky_events(vec![event]);
+    }
+}
+
 /// A key message as sync delivers it.
 #[derive(Deserialize)]
 struct SyncKeyEvent {
@@ -236,10 +340,45 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
         config,
     );
 
-    // The membership events of the room by state key, kept up by sync. The
-    // handlers go in first, so that nothing falls between what the store
-    // has now and what sync brings next.
+    // The handlers go in first, so that nothing falls between what the
+    // store has now and what sync brings next.
     let members = Arc::new(Mutex::new(HashMap::new()));
+    let handlers = watch(room, &members, &handle);
+    // The sticky events from before what sync shows of the room. A
+    // homeserver without them has none to give.
+    match sdk_client.sticky_events(room.room_id().as_str()).await {
+        Ok(events) => {
+            for event in events {
+                if let Ok(event) = serde_json::from_value(event) {
+                    feed_sticky(room, &handle, event).await;
+                }
+            }
+        }
+        Err(error) => debug!(%error, "could not ask for the sticky events of the room"),
+    }
+    for (state_key, event) in member_state(room).await? {
+        // What sync brought in the meantime is newer.
+        lock(&members).entry(state_key).or_insert(event);
+    }
+    feed(room, &members, &handle).await;
+
+    Ok(Call {
+        client: sdk_client,
+        room_id: room.room_id().to_string(),
+        slot,
+        transports,
+        handle,
+        events,
+        task: spawn(call),
+        _handlers: handlers,
+    })
+}
+
+/// Has sync tell a call what it needs to know of its room, for as long as
+/// what this returns is kept.
+fn watch(room: &Room, members: &Arc<MemberState>, handle: &Handle) -> Vec<EventHandlerDropGuard> {
+    let client = room.client();
+    // The membership events of the room by state key, kept up by sync.
     let member_handler = client.add_room_event_handler(room.room_id(), {
         let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
         move |event: SyncMemberEvent| {
@@ -269,26 +408,41 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
             async {}
         }
     });
-    for (state_key, event) in member_state(room).await? {
-        // What sync brought in the meantime is newer.
-        lock(&members).entry(state_key).or_insert(event);
-    }
-    feed(room, &members, &handle).await;
-
-    Ok(Call {
-        client: sdk_client,
-        room_id: room.room_id().to_string(),
-        slot,
-        transports,
-        handle,
-        events,
-        task: spawn(call),
-        _handlers: [
-            client.event_handler_drop_guard(member_handler),
-            client.event_handler_drop_guard(room_member_handler),
-            client.event_handler_drop_guard(key_handler),
-        ],
-    })
+    let unstable_sticky_handler = client.add_room_event_handler(room.room_id(), {
+        let (room, handle) = (room.clone(), handle.clone());
+        move |event: UnstableSticky| {
+            let (room, handle) = (room.clone(), handle.clone());
+            async move { feed_sticky(&room, &handle, event.0).await }
+        }
+    });
+    let stable_sticky_handler = client.add_room_event_handler(room.room_id(), {
+        let (room, handle) = (room.clone(), handle.clone());
+        move |event: StableSticky| {
+            let (room, handle) = (room.clone(), handle.clone());
+            async move { feed_sticky(&room, &handle, event.0).await }
+        }
+    });
+    let redaction_handler = client.add_room_event_handler(room.room_id(), {
+        let handle = handle.clone();
+        move |event: SyncRoomRedactionEvent| {
+            if let SyncRoomRedactionEvent::Original(event) = &event
+                && let Some(redacts) = event.redacts.as_ref().or(event.content.redacts.as_ref())
+            {
+                handle.redacted(redacts.as_str());
+            }
+            async {}
+        }
+    });
+    [
+        member_handler,
+        room_member_handler,
+        key_handler,
+        unstable_sticky_handler,
+        stable_sticky_handler,
+        redaction_handler,
+    ]
+    .map(|handler| client.event_handler_drop_guard(handler))
+    .into()
 }
 
 type MemberState = Mutex<HashMap<String, MemberEvent>>;
@@ -304,16 +458,7 @@ async fn feed(room: &Room, members: &MemberState, handle: &Handle) {
     let events: Vec<_> = lock(members).values().cloned().collect();
     let mut counting = Vec::new();
     for event in events {
-        let gone = match <&UserId>::try_from(event.sender.as_str()) {
-            // Not knowing a member is no sign of anything: the client may
-            // just not have loaded it.
-            Ok(user_id) => matches!(
-                room.get_member_no_sync(user_id).await,
-                Ok(Some(member)) if *member.membership() != MembershipState::Join
-            ),
-            Err(_) => true,
-        };
-        if !gone {
+        if !has_left(room, &event.sender).await {
             counting.push(event);
         }
     }

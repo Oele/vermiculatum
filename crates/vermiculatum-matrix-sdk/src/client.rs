@@ -7,7 +7,7 @@ use matrix_sdk::ruma::api::client::state::send_state_event;
 use matrix_sdk::ruma::api::error::{ErrorKind as RumaErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, UserId};
+use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, TransactionId, UserId};
 use matrix_sdk::{Client, HttpError};
 use matrix_sdk_base::crypto::CollectStrategy;
 use serde::Deserialize;
@@ -55,6 +55,11 @@ pub enum Error {
     /// There is no SFU to publish on that we can get a token for.
     #[error("no SFU to publish on")]
     NoSfu,
+    /// The room is encrypted and the membership is to go out as sticky
+    /// events. matrix-rust-sdk has no way yet to encrypt an event for a
+    /// room and leave the sending to us, which a sticky event needs.
+    #[error("cannot send sticky events to an encrypted room yet")]
+    EncryptedSticky,
     /// The client is not logged in.
     #[error("the client is not logged in")]
     NotLoggedIn,
@@ -79,6 +84,7 @@ impl ClientError for Error {
                 Some(api_error) => api_error_kind(api_error),
                 None => ErrorKind::Transient,
             },
+            Self::EncryptedSticky => ErrorKind::Unsupported,
             _ => ErrorKind::Permanent,
         }
     }
@@ -264,6 +270,73 @@ impl SdkClient {
         }
     }
 
+    /// The name the homeserver has for the parameter that makes an event
+    /// sticky, or that it has no sticky events.
+    async fn sticky_parameter(&self) -> Result<&'static str, Error> {
+        let versions = self
+            .request(Method::GET, "/_matrix/client/versions", &[], None)
+            .await?;
+        if versions["unstable_features"]["org.matrix.msc4354"] == true {
+            Ok("org.matrix.msc4354.sticky_duration_ms")
+        } else {
+            Err(Error::Refused {
+                status: StatusCode::NOT_FOUND,
+                errcode: "M_UNRECOGNIZED".to_owned(),
+                message: "the homeserver has no sticky events".to_owned(),
+                retry_after_ms: None,
+            })
+        }
+    }
+
+    /// The room an event is to go to as it is, which is not possible when
+    /// the room is encrypted.
+    async fn plain_room(&self, room_id: &str) -> Result<(), Error> {
+        let room = self
+            .client
+            .get_room(<&RoomId>::try_from(room_id)?)
+            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
+        if room.latest_encryption_state().await?.is_encrypted() {
+            return Err(Error::EncryptedSticky);
+        }
+        Ok(())
+    }
+
+    /// The sticky membership events the homeserver has for a room right
+    /// now, as it gives them to a client that starts syncing: those from
+    /// before what the client's own sync shows of the room.
+    ///
+    /// This asks for a sync of that one room by itself, since
+    /// matrix-rust-sdk does not pass on the sticky events of its own.
+    pub(crate) async fn sticky_events(&self, room_id: &str) -> Result<Vec<Value>, Error> {
+        let filter = json!({
+            "room": {
+                "rooms": [room_id],
+                "timeline": { "limit": 0 },
+                "state": { "types": [] },
+                "ephemeral": { "types": [] },
+                "account_data": { "types": [] },
+            },
+            "presence": { "types": [] },
+            "account_data": { "types": [] },
+        });
+        let query = [
+            ("filter", filter.to_string()),
+            ("timeout", "0".to_owned()),
+            ("set_presence", "offline".to_owned()),
+        ];
+        let sync = self
+            .request(Method::GET, "/_matrix/client/v3/sync", &query, None)
+            .await?;
+        let room = &sync["rooms"]["join"][room_id];
+        let events = [&room["msc4354_sticky"], &room["sticky"]]
+            .into_iter()
+            .filter_map(|section| section["events"].as_array())
+            .flatten()
+            .cloned()
+            .collect();
+        Ok(events)
+    }
+
     /// Whether the homeserver says it has delayed events as they were
     /// before they got endpoints of their own.
     async fn has_early_delayed_events(&self) -> bool {
@@ -354,6 +427,78 @@ impl MatrixClient for SdkClient {
         Ok(response.response.event_id.to_string())
     }
 
+    async fn send_sticky_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        sticky_duration_ms: u64,
+        content: Value,
+    ) -> Result<String, Error> {
+        self.plain_room(room_id).await?;
+        let parameter = self.sticky_parameter().await?;
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/{}/{}",
+            encode(room_id),
+            encode(event_type),
+            encode(TransactionId::new().as_str())
+        );
+        let query = [(parameter, sticky_duration_ms.to_string())];
+        let response = self
+            .request(Method::PUT, &path, &query, Some(&content))
+            .await?;
+        match response["event_id"].as_str() {
+            Some(event_id) => Ok(event_id.to_owned()),
+            None => Err(Error::Refused {
+                status: StatusCode::OK,
+                errcode: String::new(),
+                message: "the homeserver gave no event ID".to_owned(),
+                retry_after_ms: None,
+            }),
+        }
+    }
+
+    async fn schedule_delayed_sticky_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        sticky_duration_ms: u64,
+        delay_ms: u64,
+        content: Value,
+        transaction_id: &str,
+    ) -> Result<String, Error> {
+        self.plain_room(room_id).await?;
+        let parameter = self.sticky_parameter().await?;
+        let room = encode(room_id);
+        let event_type = encode(event_type);
+        let transaction = encode(transaction_id);
+        let response = self
+            .delayed_event_request(|generation| match DELAYED_EVENT_PREFIXES[generation] {
+                Some(prefix) => (
+                    Method::PUT,
+                    format!("{prefix}/rooms/{room}/delayed_event/{event_type}/{transaction}"),
+                    Vec::new(),
+                    json!({
+                        "delay_ms": delay_ms,
+                        "content": content,
+                        parameter: sticky_duration_ms,
+                    }),
+                ),
+                // Before it had an endpoint of its own, the delay was a
+                // parameter to sending the event.
+                None => (
+                    Method::PUT,
+                    format!("/_matrix/client/v3/rooms/{room}/send/{event_type}/{transaction}"),
+                    vec![
+                        ("org.matrix.msc4140.delay", delay_ms.to_string()),
+                        (parameter, sticky_duration_ms.to_string()),
+                    ],
+                    content.clone(),
+                ),
+            })
+            .await?;
+        delay_id(&response)
+    }
+
     async fn rtc_transports(&self) -> Result<Vec<Transport>, Error> {
         for path in [
             "/_matrix/client/v1/rtc/transports",
@@ -432,17 +577,7 @@ impl MatrixClient for SdkClient {
                 ),
             })
             .await?;
-        match response["delay_id"].as_str() {
-            Some(delay_id) => Ok(delay_id.to_owned()),
-            // A homeserver that does not know the parameter has just sent
-            // the event, which for a leave does no harm.
-            None => Err(Error::Refused {
-                status: StatusCode::NOT_FOUND,
-                errcode: "M_UNRECOGNIZED".to_owned(),
-                message: "the homeserver gave no delay ID".to_owned(),
-                retry_after_ms: None,
-            }),
-        }
+        delay_id(&response)
     }
 
     async fn update_delayed_event(
@@ -521,6 +656,21 @@ impl MatrixClient for SdkClient {
             device_id: device_id.to_string(),
         }));
         Ok(undelivered)
+    }
+}
+
+/// The delay ID in the answer to scheduling a delayed event.
+fn delay_id(response: &Value) -> Result<String, Error> {
+    match response["delay_id"].as_str() {
+        Some(delay_id) => Ok(delay_id.to_owned()),
+        // A homeserver that does not know the parameter has just sent the
+        // event, which for a leave does no harm.
+        None => Err(Error::Refused {
+            status: StatusCode::NOT_FOUND,
+            errcode: "M_UNRECOGNIZED".to_owned(),
+            message: "the homeserver gave no delay ID".to_owned(),
+            retry_after_ms: None,
+        }),
     }
 }
 

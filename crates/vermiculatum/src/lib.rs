@@ -9,7 +9,7 @@
 //! The crate is in layers, each usable by itself:
 //!
 //! - [`room_state`] and [`livekit`] are the formats: what a membership event
-//!   looks like and how its transports are read. [`sticky`] reads the format
+//!   looks like and how its transports are read. [`sticky`] is the format
 //!   that is to replace the one in room state.
 //! - [`notification`] is the event that makes the other clients ring.
 //! - [`upkeep`] and [`keys`] are state machines without I/O or a clock. They
@@ -22,6 +22,7 @@ pub mod call;
 mod client;
 pub mod keys;
 pub mod livekit;
+mod member;
 pub mod notification;
 pub mod room_state;
 mod slot;
@@ -30,5 +31,6 @@ mod transport;
 pub mod upkeep;
 
 pub use client::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient};
+pub use member::{Format, Member};
 pub use slot::Slot;
 pub use transport::Transport;

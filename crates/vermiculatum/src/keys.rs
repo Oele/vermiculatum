@@ -20,8 +20,8 @@ use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use serde_json::{Value, json};
 
+use crate::Member;
 use crate::client::Device;
-use crate::room_state::Membership;
 
 /// The type of the to-device message that carries a key.
 pub const EVENT_TYPE: &str = "io.element.call.encryption_keys";
@@ -150,7 +150,7 @@ pub struct KeyManager {
     own_member_id: String,
     own_identities: Vec<String>,
     joined: bool,
-    members: Vec<Membership>,
+    members: Vec<Member>,
     outbound: Option<Outbound>,
     sending: Option<Vec<Recipient>>,
     use_at: Option<u64>,
@@ -164,16 +164,16 @@ pub struct KeyManager {
 }
 
 impl KeyManager {
+    /// `own_member_id` is the id our membership goes by, and
     /// `own_identities` are the identities our device has on the SFUs it
     /// publishes on: see [`crate::livekit::identities`].
     pub fn new(
         config: Config,
         room_id: impl Into<String>,
         own: Device,
+        own_member_id: String,
         own_identities: Vec<String>,
     ) -> Self {
-        let own_member_id =
-            crate::livekit::legacy_participant_identity(&own.user_id, &own.device_id);
         Self {
             config,
             room_id: room_id.into(),
@@ -206,7 +206,7 @@ impl KeyManager {
 
     /// Tells the manager who is in the call now. Our own membership may be
     /// among them; it is ignored.
-    pub fn set_memberships(&mut self, memberships: &[Membership]) {
+    pub fn set_memberships(&mut self, memberships: &[Member]) {
         // New faces, new chances for what could not be sent before.
         self.failures = 0;
         self.retry_at = 0;
@@ -325,6 +325,9 @@ impl KeyManager {
         let everyone: Vec<_> = self
             .members
             .iter()
+            // A member that does not say what device it is cannot be sent
+            // anything.
+            .filter(|member| !member.device_id.is_empty())
             .map(|member| Recipient {
                 device: Device {
                     user_id: member.user_id.clone(),
@@ -440,10 +443,10 @@ impl KeyManager {
 }
 
 impl Received {
-    fn is_of(&self, member: &Membership) -> bool {
+    fn is_of(&self, member: &Member) -> bool {
         self.user_id == member.user_id
             && self.device_id == member.device_id()
-            && self.member_id == member.member_id()
+            && self.member_id == member.member_id
     }
 }
 
@@ -468,7 +471,7 @@ mod tests {
     use super::*;
     use crate::room_state::MemberEvent;
 
-    fn member(user: &str, device: &str, created_ts: u64) -> Membership {
+    fn member(user: &str, device: &str, created_ts: u64) -> Member {
         let event = MemberEvent {
             event_id: "$e".to_owned(),
             sender: user.to_owned(),
@@ -481,7 +484,10 @@ mod tests {
                 "foci_preferred": [{ "type": "livekit", "livekit_service_url": "https://j" }],
             }),
         };
-        Membership::from_event(&event).unwrap().unwrap()
+        crate::room_state::Membership::from_event(&event)
+            .unwrap()
+            .unwrap()
+            .into()
     }
 
     fn device(user: &str, device: &str) -> Device {
@@ -496,6 +502,7 @@ mod tests {
             Config::default(),
             "!room:x",
             device("@me:x", "ME"),
+            "@me:x:ME".to_owned(),
             vec!["@me:x:ME".to_owned()],
         );
         manager.set_joined(true);

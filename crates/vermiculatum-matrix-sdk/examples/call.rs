@@ -4,7 +4,8 @@
 //! environment, and optionally `SECONDS`, how long to stay in the call. With
 //! `RING` set it rings the others if it is the one to start the call. With
 //! `ABANDON` set it does not leave but just exits, as a device does whose
-//! battery runs out.
+//! battery runs out. With `STICKY` set its membership goes out as sticky
+//! events instead of room state.
 
 #![recursion_limit = "256"]
 
@@ -51,7 +52,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("RING").is_some() {
         config.notify = Some(Kind::Ring);
     }
-    let mut call = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), Some(config)).await?;
+    if env::var_os("STICKY").is_some() {
+        config.membership = vermiculatum::Format::Sticky;
+    }
+    let join = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), Some(config));
+    let mut call = Box::pin(join).await?;
     let stay = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(stay);
     loop {
@@ -64,7 +69,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Some(Event::Members(members)) => {
                 let devices: Vec<_> = members
                     .iter()
-                    .map(|member| format!("{} {}", member.user_id, member.device_id()))
+                    .map(|m| format!("{} {} {:?}", m.user_id, m.device_id, m.format))
                     .collect();
                 println!("in the call: {devices:?}");
             }

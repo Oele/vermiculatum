@@ -1,4 +1,4 @@
-//! Keeping our own membership in the room-state format alive, and ending it.
+//! Keeping our own membership alive, in either format, and ending it.
 //!
 //! [`Upkeep`] is a state machine without I/O or a clock of its own. Ask it
 //! with [`Upkeep::poll`] what to do at a given time, do the one request it
@@ -6,21 +6,23 @@
 //! than one request under way.
 //!
 //! Two things keep a membership from outliving a device that vanished. One
-//! is its `expires`, which is renewed shortly before it runs out. The other,
-//! much quicker, is a delayed leave event (MSC4140): the homeserver holds an
-//! empty membership that it sends by itself unless we keep restarting its
-//! delay. Homeservers without delayed events only get the first.
+//! is that it lapses: in room state by its `expires`, as a sticky event by
+//! no longer being sticky. It is renewed shortly before. The other, much
+//! quicker, is a delayed leave event (MSC4140): the homeserver holds a leave
+//! that it sends by itself unless we keep restarting its delay. Homeservers
+//! without delayed events only get the first.
 
 use serde_json::{Map, Value};
 
 use crate::client::{DelayedEventAction, ErrorKind};
 use crate::room_state::{self, MemberContent};
-use crate::{Slot, Transport};
+use crate::{Format, Slot, Transport, sticky};
 
 /// How to keep a membership.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// How long the membership is valid for each time it is renewed.
+    /// How long the membership is valid for each time it is renewed. A
+    /// sticky membership is never valid for more than an hour at a time.
     pub expires_ms: u64,
     /// How long before the membership lapses it is renewed.
     pub expiry_headroom_ms: u64,
@@ -67,8 +69,11 @@ const MIN_DELAYED_LEAVE_MS: u64 = 1_000;
 /// A request for the homeserver, about the membership event of our device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// Schedule an empty membership as a delayed state event.
+    /// Schedule a leave as a delayed event: a state event or a sticky one,
+    /// like the membership itself.
     ScheduleDelayedLeave {
+        /// The content of the leave.
+        content: Value,
         /// The delay to schedule it with.
         delay_ms: u64,
         /// The transaction ID to send it under. It stays the same when the
@@ -87,9 +92,10 @@ pub enum Request {
         /// [`ErrorKind::Transient`].
         timeout_ms: Option<u64>,
     },
-    /// Send the membership event with this content.
+    /// Send the membership event with this content: as a state event, or
+    /// as a sticky event that stays so for [`sticky::MAX_STICKY_MS`].
     SendMembership {
-        /// The content: a membership, or empty to leave.
+        /// The content: a membership or a leave.
         content: Value,
     },
 }
@@ -198,6 +204,8 @@ pub struct Upkeep {
     device_id: String,
     slot: Slot,
     transports: Vec<Transport>,
+    /// The id of our membership when it goes out as sticky events.
+    sticky_member_id: Option<String>,
     delay_ms: u64,
     delayed: DelayedLeave,
     held: Option<Held>,
@@ -219,8 +227,8 @@ pub struct Upkeep {
 }
 
 impl Upkeep {
-    /// A membership that is yet to be sent. `transports` are the ones to
-    /// publish on.
+    /// A membership in room state that is yet to be sent. `transports` are
+    /// the ones to publish on.
     pub fn new(
         config: Config,
         user_id: impl Into<String>,
@@ -237,6 +245,7 @@ impl Upkeep {
             device_id: device_id.into(),
             slot,
             transports,
+            sticky_member_id: None,
             delayed: DelayedLeave::Missing,
             held: None,
             maybe_joined: false,
@@ -249,6 +258,58 @@ impl Upkeep {
             leaving: false,
             failure: None,
             finished: false,
+        }
+    }
+
+    /// A membership in sticky events that is yet to be sent, under a member
+    /// id made up for it: see [`sticky::new_member_id`].
+    pub fn sticky(
+        config: Config,
+        user_id: impl Into<String>,
+        device_id: impl Into<String>,
+        member_id: impl Into<String>,
+        slot: Slot,
+        transports: Vec<Transport>,
+    ) -> Self {
+        let mut upkeep = Self::new(config, user_id, device_id, slot, transports);
+        upkeep.sticky_member_id = Some(member_id.into());
+        upkeep
+    }
+
+    /// The format the membership is sent in, which says how to carry out
+    /// the requests.
+    pub fn format(&self) -> Format {
+        match self.sticky_member_id {
+            Some(_) => Format::Sticky,
+            None => Format::RoomState,
+        }
+    }
+
+    /// How long the membership is valid each time it is sent.
+    fn period_ms(&self) -> u64 {
+        match self.sticky_member_id {
+            Some(_) => self.config.expires_ms.min(sticky::MAX_STICKY_MS),
+            None => self.config.expires_ms,
+        }
+    }
+
+    /// When the membership stops counting unless it is sent again. In room
+    /// state that is counted from when it started, as a sticky event from
+    /// when it was last sent.
+    fn lapses_at(&self, held: &Held) -> u64 {
+        if self.sticky_member_id.is_some() {
+            held.sent_at + self.period_ms()
+        } else {
+            let started = held.created_ts.unwrap_or(held.joined_at);
+            started + self.period_ms() * held.periods
+        }
+    }
+
+    /// The content that ends the membership.
+    fn leave_content(&self) -> Value {
+        match &self.sticky_member_id {
+            Some(member_id) => sticky::leave_content(&self.slot, member_id),
+            None => Value::Object(Map::new()),
         }
     }
 
@@ -350,7 +411,7 @@ impl Upkeep {
             return Some((sent, request));
         }
         may_be_in_the_room.then(|| {
-            let content = Value::Object(Map::new());
+            let content = self.leave_content();
             (Sent::Leave, Request::SendMembership { content })
         })
     }
@@ -358,6 +419,7 @@ impl Upkeep {
     fn next_while_staying(&self, now_ms: u64) -> Result<(Sent, Request), Option<u64>> {
         let schedule = || {
             let request = Request::ScheduleDelayedLeave {
+                content: self.leave_content(),
                 delay_ms: self.delay_ms,
                 transaction_id: format!("{}-{}", self.transaction_base, self.schedules),
             };
@@ -393,7 +455,8 @@ impl Upkeep {
             });
         };
         let started = held.created_ts.unwrap_or(held.joined_at);
-        let renew_at = (started + self.config.expires_ms * held.periods)
+        let renew_at = self
+            .lapses_at(held)
             .saturating_sub(self.config.expiry_headroom_ms);
         let (protected, restart_at) = match &self.delayed {
             DelayedLeave::Missing => return Ok(schedule()),
@@ -423,6 +486,18 @@ impl Upkeep {
     }
 
     fn membership(&self, created_ts: Option<u64>, periods: u64) -> Request {
+        if let Some(member_id) = &self.sticky_member_id {
+            // The same every time: sending it again is what renews it.
+            let content = sticky::join_content(
+                &self.user_id,
+                &self.device_id,
+                member_id,
+                &self.slot,
+                &self.transports,
+                self.config.intent.as_deref(),
+            );
+            return Request::SendMembership { content };
+        }
         let mut content = MemberContent::new(
             &self.user_id,
             &self.device_id,
@@ -608,7 +683,8 @@ impl Upkeep {
     }
 
     fn renewal_sent(&mut self, now_ms: u64, sent_at: u64, outcome: Result<Response, ErrorKind>) {
-        let Some(held) = &mut self.held else {
+        let lapses_at = self.held.as_ref().map(|held| self.lapses_at(held));
+        let (Some(held), Some(lapses_at)) = (&mut self.held, lapses_at) else {
             return;
         };
         match outcome {
@@ -620,8 +696,6 @@ impl Upkeep {
                 self.confirm_delayed_leave(now_ms);
             }
             Err(kind @ (ErrorKind::RateLimited { .. } | ErrorKind::Transient)) => {
-                let started = held.created_ts.unwrap_or(held.joined_at);
-                let lapses_at = started + self.config.expires_ms * held.periods;
                 // Keep at it until nobody sees the membership anymore, then
                 // start afresh.
                 self.retries = 0;

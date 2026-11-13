@@ -11,9 +11,11 @@ use serde_json::{Value, json};
 use vermiculatum::call::{self, Config, Event, Events, Handle, Runtime};
 use vermiculatum::keys::{self, MediaKey};
 use vermiculatum::room_state::MemberEvent;
+use vermiculatum::sticky::{self, Roster, StickyEvent};
 use vermiculatum::upkeep::Status;
 use vermiculatum::{
-    ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient, Slot, Transport,
+    ClientError, DelayedEventAction, Device, ErrorKind, Format, MatrixClient, Member, Slot,
+    Transport,
 };
 
 const ROOM: &str = "!room:example.com";
@@ -41,6 +43,8 @@ struct DelayedLeave {
     delay_id: String,
     delay_ms: u64,
     fires_at: u64,
+    /// The content it is sent with as a sticky event, if it is one.
+    sticky: Option<Value>,
 }
 
 /// The clock, and the homeserver as far as it concerns our device.
@@ -56,6 +60,10 @@ struct World {
     scheduled: Cell<u32>,
     key_messages: RefCell<Vec<(Vec<Device>, Value)>>,
     room_events: RefCell<Vec<(String, Value)>>,
+    /// Whether the homeserver has sticky events.
+    sticky_events: Cell<bool>,
+    /// The sticky membership events of the room, as they were sent.
+    sticky: RefCell<Vec<StickyEvent>>,
 }
 
 impl World {
@@ -70,6 +78,8 @@ impl World {
             scheduled: Cell::new(0),
             key_messages: RefCell::default(),
             room_events: RefCell::default(),
+            sticky_events: Cell::new(true),
+            sticky: RefCell::default(),
         }
     }
 
@@ -77,8 +87,41 @@ impl World {
     fn tick(&self) {
         let mut delayed_leave = self.delayed_leave.borrow_mut();
         if let Some(due) = delayed_leave.take_if(|d| d.fires_at <= self.now.get()) {
-            *self.membership.borrow_mut() = Some((due.fires_at, json!({})));
+            self.send_delayed(due.fires_at, due);
         }
+    }
+
+    fn send_delayed(&self, at: u64, delayed: DelayedLeave) {
+        match delayed.sticky {
+            Some(content) => drop(self.stick(ME, at, content)),
+            None => *self.membership.borrow_mut() = Some((at, json!({}))),
+        }
+    }
+
+    /// Puts a sticky membership event in the room and returns its ID.
+    fn stick(&self, sender: &str, at: u64, content: Value) -> String {
+        let mut sticky = self.sticky.borrow_mut();
+        let event_id = format!("$sticky{}", sticky.len());
+        sticky.push(StickyEvent {
+            event_id: event_id.clone(),
+            sender: sender.to_owned(),
+            origin_server_ts: at,
+            sticky_duration_ms: sticky::MAX_STICKY_MS,
+            sticky_until: at + sticky::MAX_STICKY_MS,
+            content,
+        });
+        event_id
+    }
+
+    /// Who is in the call going by the sticky events, as someone sees it
+    /// who has been given all of them.
+    fn sticky_members(&self) -> Vec<Member> {
+        self.tick();
+        let mut roster = Roster::default();
+        for event in self.sticky.borrow().iter() {
+            roster.insert(event.clone());
+        }
+        roster.members(&Slot::room_call(), self.now.get())
     }
 
     fn request(&self) -> Result<(), Refused> {
@@ -144,6 +187,58 @@ impl MatrixClient for &World {
         }))
     }
 
+    fn send_sticky_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        sticky_duration_ms: u64,
+        content: Value,
+    ) -> impl Future<Output = Result<String, Refused>> {
+        assert_eq!(
+            (room_id, event_type, sticky_duration_ms),
+            (ROOM, "org.matrix.msc4143.rtc.member", 3_600_000)
+        );
+        let sent = self.request().and_then(|()| {
+            if !self.sticky_events.get() {
+                return Err(Refused(ErrorKind::Unsupported));
+            }
+            Ok(self.stick(ME, self.now.get(), content))
+        });
+        ready(sent)
+    }
+
+    fn schedule_delayed_sticky_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        sticky_duration_ms: u64,
+        delay_ms: u64,
+        content: Value,
+        transaction_id: &str,
+    ) -> impl Future<Output = Result<String, Refused>> {
+        assert_ne!(transaction_id, "");
+        assert_eq!(
+            (room_id, event_type, sticky_duration_ms),
+            (ROOM, "org.matrix.msc4143.rtc.member", 3_600_000)
+        );
+        assert_eq!(content["member"]["membership"], "leave");
+        let scheduled = self.request().and_then(|()| {
+            if !self.sticky_events.get() || !self.delayed_events.get() {
+                return Err(Refused(ErrorKind::Unsupported));
+            }
+            self.scheduled.set(self.scheduled.get() + 1);
+            let delay_id = format!("delay{}", self.scheduled.get());
+            *self.delayed_leave.borrow_mut() = Some(DelayedLeave {
+                delay_id: delay_id.clone(),
+                delay_ms,
+                fires_at: self.now.get() + delay_ms,
+                sticky: Some(content),
+            });
+            Ok(delay_id)
+        });
+        ready(scheduled)
+    }
+
     fn rtc_transports(&self) -> impl Future<Output = Result<Vec<Transport>, Refused>> {
         let transport = json!({ "type": "livekit", "livekit_service_url": "https://jwt" });
         ready(Ok(vec![serde_json::from_value(transport).unwrap()]))
@@ -195,6 +290,7 @@ impl MatrixClient for &World {
                 delay_id: delay_id.clone(),
                 delay_ms,
                 fires_at: self.now.get() + delay_ms,
+                sticky: None,
             });
             Ok(delay_id)
         });
@@ -215,8 +311,8 @@ impl MatrixClient for &World {
                 DelayedEventAction::Restart => found.fires_at = self.now.get() + found.delay_ms,
                 DelayedEventAction::Cancel => *delayed_leave = None,
                 DelayedEventAction::Send => {
-                    *delayed_leave = None;
-                    *self.membership.borrow_mut() = Some((self.now.get(), json!({})));
+                    let due = delayed_leave.take().expect("it was found");
+                    self.send_delayed(self.now.get(), due);
                 }
             }
             Ok(())
@@ -661,4 +757,265 @@ fn does_not_ring_for_a_call_that_was_already_going() {
     handle.room_state(world.room_state(&[]));
     assert!(pass(&world, &mut call, 1_000).is_none());
     assert!(world.room_events.borrow().is_empty());
+}
+
+fn start_sticky(
+    world: &World,
+    keys: Option<keys::Config>,
+) -> (
+    Handle,
+    Events,
+    impl Future<Output = Result<(), call::Error<Refused>>>,
+) {
+    let config = Config {
+        keys,
+        membership: Format::Sticky,
+        ..Config::default()
+    };
+    let slot = Slot::room_call();
+    call::start(world, world, ROOM.to_owned(), slot, false, config)
+}
+
+fn member_lists(events: &[Event]) -> Vec<&Vec<Member>> {
+    let mut lists = Vec::new();
+    for event in events {
+        if let Event::Members(members) = event {
+            lists.push(members);
+        }
+    }
+    lists
+}
+
+#[test]
+fn joins_and_leaves_with_sticky_events() {
+    let world = World::new();
+    let (handle, mut events, call) = start_sticky(&world, None);
+    let mut call = pin!(call);
+
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    // Nothing went into the state of the room.
+    assert!(world.membership.borrow().is_none());
+    let members = world.sticky_members();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].member_id, handle.member_id());
+    assert_eq!(
+        (&*members[0].user_id, &*members[0].device_id),
+        (ME, "MYDEVICE")
+    );
+    assert_eq!(world.scheduled.get(), 1);
+    // We count ourselves in without waiting to be handed our own event.
+    let events_so_far = drain(&mut events);
+    assert_eq!(statuses(&events_so_far), [Status::Joining, Status::Joined]);
+    let lists = member_lists(&events_so_far);
+    assert_eq!(lists.last().unwrap().len(), 1);
+    assert_eq!(lists.last().unwrap()[0].format, Format::Sticky);
+
+    // Being handed it after all changes nothing.
+    handle.sticky_events(world.sticky.borrow().clone());
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(member_lists(&drain(&mut events)).len(), 0);
+
+    handle.leave();
+    assert!(matches!(pass(&world, &mut call, 1_000), Some(Ok(()))));
+    assert_eq!(world.sticky_members(), []);
+    assert!(world.delayed_leave.borrow().is_none());
+    let last = world.sticky.borrow().last().cloned().unwrap();
+    assert_eq!(last.content["member"]["membership"], "leave");
+    assert_eq!(last.content["sticky_key"], handle.member_id());
+}
+
+#[test]
+fn every_sticky_join_has_a_member_id_of_its_own() {
+    let world = World::new();
+    let (first, ..) = start_sticky(&world, None);
+    let (second, ..) = start_sticky(&world, None);
+    assert_ne!(first.member_id(), second.member_id());
+    // In room state the id is the device, as deployed clients expect.
+    let (in_state, ..) = start(&world, None);
+    assert_eq!(in_state.member_id(), "@me:example.com:MYDEVICE");
+}
+
+#[test]
+fn renews_a_sticky_membership_before_it_stops_being_sticky() {
+    let world = World::new();
+    let (handle, mut events, call) = start_sticky(&world, None);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    let joined_at = world.sticky.borrow()[0].origin_server_ts;
+    handle.sticky_events(world.sticky.borrow().clone());
+
+    let hour = sticky::MAX_STICKY_MS;
+    assert!(pass(&world, &mut call, hour - 7_000).is_none());
+    assert_eq!(world.sticky.borrow().len(), 1);
+    assert!(pass(&world, &mut call, 2_000).is_none());
+    assert_eq!(world.sticky.borrow().len(), 2);
+    // The same membership, sent again.
+    let sent = world.sticky.borrow().clone();
+    assert_eq!(sent[0].content, sent[1].content);
+
+    // It never lapsed, and to everyone it has been one membership.
+    handle.sticky_events(sent);
+    assert!(pass(&world, &mut call, 2 * hour).is_none());
+    assert_eq!(world.sticky.borrow().len(), 4);
+    let events = drain(&mut events);
+    let lists = member_lists(&events);
+    assert!(lists.len() > 1);
+    assert!(lists.iter().all(|members| members.len() == 1));
+    assert!(
+        lists
+            .iter()
+            .all(|members| members[0].created_ts == joined_at)
+    );
+}
+
+#[test]
+fn the_homeserver_ends_the_sticky_membership_of_a_device_that_vanished() {
+    let world = World::new();
+    let (_handle, _events, call) = start_sticky(&world, None);
+    {
+        let mut call = pin!(call);
+        assert!(pass(&world, &mut call, 20_000).is_none());
+        assert_eq!(world.sticky_members().len(), 1);
+    }
+    world.now.set(world.now.get() + 8_000);
+    assert_eq!(world.sticky_members(), []);
+}
+
+#[test]
+fn comes_back_with_sticky_events_after_being_out_of_reach() {
+    let world = World::new();
+    let (handle, mut events, call) = start_sticky(&world, None);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 20_000).is_none());
+    handle.sticky_events(world.sticky.borrow().clone());
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    drain(&mut events);
+
+    world.reachable.set(false);
+    assert!(pass(&world, &mut call, 30_000).is_none());
+    assert_eq!(world.sticky_members(), []);
+    assert_eq!(statuses(&drain(&mut events)), [Status::Disconnected]);
+
+    world.reachable.set(true);
+    assert!(pass(&world, &mut call, 5_000).is_none());
+    // Back under the id it had, so that its keys still fit.
+    let members = world.sticky_members();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].member_id, handle.member_id());
+    assert_eq!(
+        statuses(&drain(&mut events)),
+        [Status::Joining, Status::Joined]
+    );
+    assert_eq!(world.scheduled.get(), 2);
+}
+
+#[test]
+fn rejoins_when_the_homeserver_ended_the_sticky_membership_behind_our_back() {
+    let world = World::new();
+    let (handle, _events, call) = start_sticky(&world, None);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 20_000).is_none());
+    handle.sticky_events(world.sticky.borrow().clone());
+    assert!(pass(&world, &mut call, 100).is_none());
+
+    // A leave of ours that we never sent.
+    let leave = sticky::leave_content(&Slot::room_call(), handle.member_id());
+    world.stick(ME, world.now.get(), leave);
+    assert_eq!(world.sticky_members(), []);
+    handle.sticky_events(world.sticky.borrow().clone());
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert_eq!(world.sticky_members().len(), 1);
+}
+
+#[test]
+fn fails_on_a_homeserver_without_sticky_events() {
+    let world = World::new();
+    world.sticky_events.set(false);
+    let (_handle, _events, call) = start_sticky(&world, None);
+    let mut call = pin!(call);
+    let end = pass(&world, &mut call, 60_000);
+    assert!(matches!(
+        end,
+        Some(Err(call::Error::Membership(ErrorKind::Unsupported)))
+    ));
+    assert_eq!(world.sticky.borrow().len(), 0);
+    assert!(world.delayed_leave.borrow().is_none());
+}
+
+#[test]
+fn sees_members_in_both_formats_and_exchanges_keys_with_them() {
+    let world = World::new();
+    let (handle, mut events, call) = start_sticky(&world, Some(keys::Config::default()));
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+
+    // One in sticky events, one in room state, and one in both.
+    let transport: Transport =
+        serde_json::from_value(json!({ "type": "livekit", "url": "wss://sfu" })).unwrap();
+    let slot = Slot::room_call();
+    let join = |user, device, id| {
+        sticky::join_content(
+            user,
+            device,
+            id,
+            &slot,
+            std::slice::from_ref(&transport),
+            None,
+        )
+    };
+    let now = world.now.get();
+    world.stick("@a:example.com", now, join("@a:example.com", "A", "ida"));
+    world.stick("@c:example.com", now, join("@c:example.com", "C", "idc"));
+    handle.sticky_events(world.sticky.borrow().clone());
+    handle.room_state(vec![
+        other("@b:example.com", "B", now),
+        other("@c:example.com", "C", now),
+    ]);
+    assert!(pass(&world, &mut call, 5_000).is_none());
+
+    let events_so_far = drain(&mut events);
+    let members = member_lists(&events_so_far).last().copied().unwrap();
+    let mut seen: Vec<_> = members
+        .iter()
+        .map(|m| (m.device_id.as_str(), m.format, m.member_id.as_str()))
+        .collect();
+    seen.sort_unstable_by_key(|member| member.0);
+    assert_eq!(
+        seen,
+        [
+            ("A", Format::Sticky, "ida"),
+            ("B", Format::RoomState, "@b:example.com:B"),
+            ("C", Format::Sticky, "idc"),
+            ("MYDEVICE", Format::Sticky, handle.member_id()),
+        ]
+    );
+    // Our key went to all three, under the id of our membership.
+    let key_messages = world.key_messages.borrow();
+    let mut recipients: Vec<_> = key_messages
+        .iter()
+        .flat_map(|(recipients, _)| recipients.iter().map(|d| d.device_id.as_str()))
+        .collect();
+    recipients.sort_unstable();
+    assert_eq!(recipients, ["A", "B", "C"]);
+    assert_eq!(key_messages[0].1["member"]["id"], handle.member_id());
+
+    // A key of the sticky member is matched to it by its member id.
+    let own_key = &key_messages[0].1;
+    let mut theirs = own_key.clone();
+    theirs["member_id"] = "ida".into();
+    theirs["member"] = json!({ "id": "ida", "claimed_device_id": "A" });
+    theirs["device_id"] = "A".into();
+    drop(key_messages);
+    handle.key_message("@a:example.com", Some("A"), theirs);
+    assert!(pass(&world, &mut call, 100).is_none());
+    let events = drain(&mut events);
+    let received: Vec<_> = media_keys(&events).into_iter().filter(|k| !k.own).collect();
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        received[0].livekit_identities,
+        [vermiculatum::livekit::participant_identity(
+            "@a:example.com",
+            "ida"
+        )]
+    );
 }

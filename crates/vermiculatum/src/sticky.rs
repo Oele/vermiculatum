@@ -8,15 +8,17 @@
 //! A member is in the call while the event that counts for its key is a
 //! join and still sticky.
 //!
-//! What is here reads the format. Nothing sends it yet.
+//! [`Roster`] reads the format and [`join_content`] and [`leave_content`]
+//! write it; [`crate::upkeep`] decides when to send them.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::Transport;
-use crate::livekit;
+use crate::livekit::{self, LivekitTransport};
+use crate::member::Member;
+use crate::{Slot, Transport};
 
 /// The type of the membership event, as deployed.
 pub const EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
@@ -81,7 +83,10 @@ impl StickyMap {
         };
         let key = (event.sender.clone(), sticky_key.to_owned());
         let rank = |event: &StickyEvent| (event.intended_expiry(), event.event_id.clone());
+        // The same event again replaces itself: what the homeserver says
+        // of it is better than what its sender guessed when sending it.
         if let Some(current) = self.entries.get(&key)
+            && current.event_id != event.event_id
             && rank(current) >= rank(&event)
         {
             return false;
@@ -115,7 +120,7 @@ impl StickyMap {
 
 /// The `member` of a membership event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Member {
+pub struct MemberInfo {
     /// The id of this membership, made up anew for every join.
     pub id: String,
     /// `join` or `leave`. Events from before this existed are joins.
@@ -158,7 +163,7 @@ pub struct MemberContent {
     /// The slot the member is in, `{application}#{id}`.
     pub slot_id: String,
     /// Who the member is.
-    pub member: Member,
+    pub member: MemberInfo,
     /// The application running in the slot.
     pub application: Application,
     /// How to reach the member's media.
@@ -222,6 +227,153 @@ impl MemberContent {
             device_id,
             &self.member.id,
         )
+    }
+}
+
+/// The content with which a device joins a slot, and with which it later
+/// renews that membership before its event stops being sticky.
+///
+/// LiveKit transports are published under both the legacy type and the
+/// MSC's, legacy first: clients that only know the former take the first
+/// transport they find. `intent` is `audio` or `video`.
+pub fn join_content(
+    user_id: &str,
+    device_id: &str,
+    member_id: &str,
+    slot: &Slot,
+    transports: &[Transport],
+    intent: Option<&str>,
+) -> Value {
+    let mut application = Map::new();
+    if let Some(intent) = intent {
+        // The name from before the MSC settled on one, and the one it
+        // settled on.
+        let plain = intent.strip_prefix("m.").unwrap_or(intent);
+        application.insert("m.call.intent".to_owned(), plain.into());
+        application.insert("intent".to_owned(), format!("m.{plain}").into());
+    }
+    let published = transports
+        .iter()
+        .flat_map(|transport| {
+            let kinds = if LivekitTransport::from_transport(transport).is_some() {
+                vec![livekit::LEGACY_TRANSPORT_TYPE, livekit::TRANSPORT_TYPE]
+            } else {
+                vec![transport.kind.as_str()]
+            };
+            kinds.into_iter().map(|kind| Transport {
+                kind: kind.to_owned(),
+                properties: transport.properties.clone(),
+            })
+        })
+        .collect();
+    let content = MemberContent {
+        slot_id: slot.slot_id(),
+        member: MemberInfo {
+            id: member_id.to_owned(),
+            membership: Some("join".to_owned()),
+            user_id: Some(user_id.to_owned()),
+            device_id: Some(device_id.to_owned()),
+        },
+        application: Application {
+            kind: slot.application.clone(),
+            properties: application,
+        },
+        transports: Transports {
+            published,
+            can_subscribe: vec![
+                livekit::LEGACY_TRANSPORT_TYPE.to_owned(),
+                livekit::TRANSPORT_TYPE.to_owned(),
+            ],
+        },
+    };
+    let mut content = serde_json::to_value(content).expect("a membership is plain JSON");
+    set_sticky_key(&mut content, member_id);
+    content
+}
+
+/// The content with which the member of that id leaves a slot.
+pub fn leave_content(slot: &Slot, member_id: &str) -> Value {
+    let mut content = serde_json::json!({
+        "slot_id": slot.slot_id(),
+        "member": { "id": member_id, "membership": "leave" },
+    });
+    set_sticky_key(&mut content, member_id);
+    content
+}
+
+/// Readers go by either name of the key, so give both.
+fn set_sticky_key(content: &mut Value, key: &str) {
+    content["sticky_key"] = key.into();
+    content["msc4354_sticky_key"] = key.into();
+}
+
+/// A member id for a new membership: random, as the MSC wants it, so that
+/// what is derived from it gives nothing away.
+pub fn new_member_id() -> String {
+    use std::fmt::Write as _;
+
+    let mut random = [0; 16];
+    getrandom::getrandom(&mut random).expect("the system has randomness");
+    random.iter().fold(String::new(), |mut id, byte| {
+        let _ = write!(id, "{byte:02x}");
+        id
+    })
+}
+
+/// Who is in the calls of a room going by its sticky membership events.
+#[derive(Clone, Debug, Default)]
+pub struct Roster {
+    map: StickyMap,
+    /// When each membership that is there now was first seen to start, by
+    /// sender and sticky key: renewing it must not make it look new.
+    joined_since: HashMap<(String, String), u64>,
+}
+
+impl Roster {
+    /// Takes in a membership event, of type [`EVENT_TYPE`] or
+    /// [`STABLE_EVENT_TYPE`], in whatever order they come.
+    pub fn insert(&mut self, event: StickyEvent) {
+        self.map.insert(event);
+    }
+
+    /// Takes in several membership events.
+    pub fn extend(&mut self, events: impl IntoIterator<Item = StickyEvent>) {
+        for event in events {
+            self.insert(event);
+        }
+    }
+
+    /// Forgets an event that was redacted.
+    pub fn redact(&mut self, event_id: &str) {
+        self.map.redact(event_id);
+    }
+
+    /// The devices in a slot at `now_ms`, longest in the call first.
+    pub fn members(&mut self, slot: &Slot, now_ms: u64) -> Vec<Member> {
+        self.map.expire(now_ms);
+        let slot_id = slot.slot_id();
+        let mut joined = HashMap::new();
+        let mut members = Vec::new();
+        for event in self.map.events(now_ms) {
+            let Membership::Joined(content) = Membership::from_event(event) else {
+                continue;
+            };
+            let key = (event.sender.clone(), content.member.id.clone());
+            let since = self.joined_since.get(&key).copied();
+            let since = since.map_or(event.origin_server_ts, |ts| ts.min(event.origin_server_ts));
+            joined.insert(key, since);
+            if content.slot_id == slot_id {
+                members.push(Member::from_sticky(event, &content, since));
+            }
+        }
+        self.joined_since = joined;
+        members.sort_by(|a, b| (a.created_ts, &a.event_id).cmp(&(b.created_ts, &b.event_id)));
+        members
+    }
+
+    /// The moment the next event stops being sticky, if there are any.
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.map.next_expiry()
     }
 }
 
@@ -363,5 +515,71 @@ mod tests {
                 "{broken:?}"
             );
         }
+    }
+
+    #[test]
+    fn what_we_write_reads_back() {
+        let transport: Transport =
+            serde_json::from_value(json!({ "type": "livekit", "url": "wss://sfu.example.com" }))
+                .unwrap();
+        let slot = Slot::room_call();
+        let content = join_content("@a:x", "DEVICE", "abc", &slot, &[transport], Some("video"));
+        assert_eq!(content["slot_id"], "m.call#ROOM");
+        assert_eq!(content["sticky_key"], "abc");
+        assert_eq!(content["msc4354_sticky_key"], "abc");
+        assert_eq!(content["application"]["intent"], "m.video");
+        assert_eq!(content["application"]["m.call.intent"], "video");
+        assert_eq!(content["transports"]["published"][0]["type"], "livekit");
+        assert_eq!(content["transports"]["published"][1]["type"], "m.livekit");
+
+        let mut roster = Roster::default();
+        roster.insert(event("$1", "@a:x", 1_000, 10_000, content.clone()));
+        let members = roster.members(&slot, 2_000);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_id, "DEVICE");
+        assert_eq!(members[0].member_id, "abc");
+        assert_eq!(members[0].expires_ts, 11_000);
+        assert_eq!(
+            members[0].livekit_identities(),
+            [livekit::participant_identity("@a:x", "abc")]
+        );
+        // Another slot has nobody.
+        let other = Slot {
+            application: "m.call".to_owned(),
+            id: "other".to_owned(),
+        };
+        assert_eq!(roster.members(&other, 2_000), []);
+
+        // Renewed: still the membership from back then, valid for longer.
+        roster.insert(event("$2", "@a:x", 9_000, 10_000, content));
+        let members = roster.members(&slot, 9_500);
+        assert_eq!(
+            (members[0].created_ts, members[0].expires_ts),
+            (1_000, 19_000)
+        );
+        assert_eq!(members[0].event_id, "$2");
+
+        roster.insert(event(
+            "$3",
+            "@a:x",
+            9_600,
+            10_000,
+            leave_content(&slot, "abc"),
+        ));
+        assert_eq!(roster.members(&slot, 9_700), []);
+        assert_ne!(new_member_id(), new_member_id());
+    }
+
+    #[test]
+    fn a_membership_ends_when_its_event_stops_being_sticky_or_is_redacted() {
+        let slot = Slot::room_call();
+        let mut roster = Roster::default();
+        roster.insert(event("$1", "@a:x", 1_000, 10_000, join("abc")));
+        roster.insert(event("$2", "@b:x", 2_000, 10_000, join("def")));
+        assert_eq!(roster.next_expiry(), Some(11_000));
+        assert_eq!(roster.members(&slot, 10_999).len(), 2);
+        assert_eq!(roster.members(&slot, 11_000).len(), 1);
+        roster.redact("$2");
+        assert_eq!(roster.members(&slot, 11_000), []);
     }
 }

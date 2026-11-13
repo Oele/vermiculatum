@@ -80,14 +80,15 @@ impl TokenRequest {
     /// hands out tokens this way.
     ///
     /// `publisher` is the Matrix ID of that member, and `user_id` and
-    /// `device_id` are our own. For our own SFU the two users are the same.
+    /// `member_id` are our own: the latter is the id of our membership. For
+    /// our own SFU the two users are the same.
     pub fn new(
         transport: &Transport,
         publisher: &str,
         room_id: &str,
         slot: &Slot,
         user_id: &str,
-        device_id: &str,
+        member_id: &str,
     ) -> Option<Self> {
         let livekit = LivekitTransport::from_transport(transport)?;
         let server_of = |user: &str| user.split_once(':').map(|(_, server)| server.to_owned());
@@ -99,7 +100,7 @@ impl TokenRequest {
             url: livekit.url?.to_owned(),
             room_id: room_id.to_owned(),
             slot_id: slot.slot_id(),
-            member_id: legacy_participant_identity(user_id, device_id),
+            member_id: member_id.to_owned(),
             // Our own homeserver is what a homeserver assumes.
             server_name: server_name.filter(|server| Some(server) != server_of(user_id).as_ref()),
         })
@@ -235,7 +236,7 @@ mod tests {
                 "!r:a.org",
                 &room_call,
                 "@me:a.org",
-                "DEV",
+                "@me:a.org:DEV",
             )
         };
         let ours = transport(json!({ "type": "livekit", "url": "wss://sfu.a.org" }));
