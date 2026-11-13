@@ -80,6 +80,10 @@ The sticky format is asked for with `config.membership = Format::Sticky`,
 and needs a homeserver with sticky events. The membership then goes by a
 random id, `call.member_id()`, instead of the device's.
 
+By default media keys are taken from any device of a member. `join_with`
+takes a `Trust` that narrows that to devices signed by their owner, or to
+users whose identity was verified, and that says which devices get ours.
+
 Clients differ in when they encrypt media. Element Call does in encrypted
 rooms only, which is what `default_config` goes by. FluffyChat always does,
 so its media in an unencrypted room can only be seen with

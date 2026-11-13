@@ -10,11 +10,14 @@
 mod client;
 
 use std::collections::HashMap;
+use std::future::ready;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use matrix_sdk::Room;
-use matrix_sdk::deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedState};
+use matrix_sdk::deserialized_responses::{
+    EncryptionInfo, RawAnySyncOrStrippedState, VerificationLevel, VerificationState,
+};
 use matrix_sdk::event_handler::{EventHandlerDropGuard, HandlerKind, SyncEvent};
 use matrix_sdk::executor::{JoinHandle, spawn};
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
@@ -23,7 +26,7 @@ use matrix_sdk::ruma::events::{False, StateEventType};
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, UserId};
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 use vermiculatum::call::{self, Config, Events, Handle, Runtime};
 use vermiculatum::livekit::{self, LivekitTransport, TokenRequest};
 use vermiculatum::room_state::{self, MemberEvent};
@@ -325,13 +328,60 @@ pub async fn default_config(room: &Room) -> Result<Config, Error> {
     })
 }
 
+/// Whose media keys to take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyTrust {
+    /// Those of any device of a member, as long as they came encrypted.
+    #[default]
+    Any,
+    /// Only those of devices that their owner has signed, which keeps out a
+    /// device that a homeserver added to an account by itself.
+    CrossSigned,
+    /// Only those of devices of users whose identity we have verified.
+    Verified,
+}
+
+impl KeyTrust {
+    fn takes(self, state: &VerificationState) -> bool {
+        match (self, state) {
+            (Self::Any, _) | (_, VerificationState::Verified) => true,
+            (Self::CrossSigned, VerificationState::Unverified(level)) => {
+                *level == VerificationLevel::UnverifiedIdentity
+            }
+            (Self::Verified, VerificationState::Unverified(_)) => false,
+        }
+    }
+}
+
+/// Which devices to exchange media keys with.
+#[derive(Clone, Debug, Default)]
+pub struct Trust {
+    /// Which devices of the other members get our keys. By default all of
+    /// them do.
+    pub share_with: CollectStrategy,
+    /// Whose keys we take.
+    pub accept_from: KeyTrust,
+}
+
 /// Joins the call of a slot in a room, and stays in it in the background.
 ///
 /// The client has to be syncing for the call to see who else is there and
 /// to receive their keys. Without a `config`, [`default_config`] is used.
 pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Call, Error> {
+    join_with(room, slot, config, Trust::default()).await
+}
+
+/// Like [`join`], with a say in which devices to exchange media keys with.
+pub async fn join_with(
+    room: &Room,
+    slot: Slot,
+    config: Option<Config>,
+    trust: Trust,
+) -> Result<Call, Error> {
     let client = room.client();
-    let sdk_client = SdkClient::new(client.clone()).ok_or(Error::NotLoggedIn)?;
+    let sdk_client = SdkClient::new(client.clone())
+        .ok_or(Error::NotLoggedIn)?
+        .with_share_strategy(trust.share_with);
     let mut config = match config {
         Some(config) => config,
         None => default_config(room).await?,
@@ -355,7 +405,7 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
     // The handlers go in first, so that nothing falls between what the
     // store has now and what sync brings next.
     let members = Arc::new(Mutex::new(HashMap::new()));
-    let handlers = watch(room, &members, &handle);
+    let handlers = watch(room, &members, &handle, trust.accept_from);
     // The sticky events from before what sync shows of the room. A
     // homeserver without them has none to give.
     match sdk_client.sticky_events(room.room_id().as_str()).await {
@@ -385,7 +435,12 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
 
 /// Has sync tell a call what it needs to know of its room, for as long as
 /// what this returns is kept.
-fn watch(room: &Room, members: &Arc<MemberState>, handle: &Handle) -> Vec<EventHandlerDropGuard> {
+fn watch(
+    room: &Room,
+    members: &Arc<MemberState>,
+    handle: &Handle,
+    accept_from: KeyTrust,
+) -> Vec<EventHandlerDropGuard> {
     let client = room.client();
     // The membership events of the room by state key, kept up by sync.
     let member_handler = client.add_room_event_handler(room.room_id(), {
@@ -411,10 +466,15 @@ fn watch(room: &Room, members: &Arc<MemberState>, handle: &Handle) -> Vec<EventH
             // Without this the message came in the clear, and is not to be
             // trusted with anything.
             if let Some(info) = encryption_info {
+                if !accept_from.takes(&info.verification_state) {
+                    let state = &info.verification_state;
+                    warn!(sender = %event.sender, ?state, "not taking a media key");
+                    return ready(());
+                }
                 let device = info.sender_device.as_ref().map(|device| device.as_str());
                 handle.key_message(&event.sender, device, event.content);
             }
-            async {}
+            ready(())
         }
     });
     let unstable_sticky_handler = client.add_room_event_handler(room.room_id(), {
@@ -496,4 +556,23 @@ async fn member_state(room: &Room) -> Result<Vec<(String, MemberEvent)>, Error> 
         })
         .map(SyncMemberEvent::into_parts)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_keys_as_far_as_it_trusts() {
+        let verified = VerificationState::Verified;
+        let signed = VerificationState::Unverified(VerificationLevel::UnverifiedIdentity);
+        let unsigned = VerificationState::Unverified(VerificationLevel::UnsignedDevice);
+        let changed = VerificationState::Unverified(VerificationLevel::VerificationViolation);
+        let takes = |trust: KeyTrust| {
+            [&verified, &signed, &unsigned, &changed].map(|state| trust.takes(state))
+        };
+        assert_eq!(takes(KeyTrust::Any), [true, true, true, true]);
+        assert_eq!(takes(KeyTrust::CrossSigned), [true, true, false, false]);
+        assert_eq!(takes(KeyTrust::Verified), [true, false, false, false]);
+    }
 }

@@ -5,7 +5,9 @@
 //! `RING` set it rings the others if it is the one to start the call. With
 //! `ABANDON` set it does not leave but just exits, as a device does whose
 //! battery runs out. With `STICKY` set its membership goes out as sticky
-//! events instead of room state.
+//! events instead of room state. `TRUST` set to `cross-signed` or `verified`
+//! says whose media keys it takes, and with `CROSS_SIGN` set it signs its
+//! own device first.
 
 #![recursion_limit = "256"]
 
@@ -17,9 +19,11 @@ use futures_util::StreamExt;
 use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
+use matrix_sdk::ruma::api::client::uiaa;
 use vermiculatum::Slot;
 use vermiculatum::call::Event;
 use vermiculatum::notification::Kind;
+use vermiculatum_matrix_sdk::{KeyTrust, Trust};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -38,6 +42,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .login_username(&username, &password)
         .initial_device_display_name("vermiculatum example")
         .await?;
+    if env::var_os("CROSS_SIGN").is_some() {
+        let encryption = client.encryption();
+        if let Err(error) = encryption.bootstrap_cross_signing(None).await {
+            let response = error
+                .as_uiaa_response()
+                .ok_or("cannot set up cross-signing")?;
+            let user =
+                uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(username.clone()));
+            let mut auth = uiaa::Password::new(user, password.clone());
+            auth.session.clone_from(&response.session);
+            let auth = uiaa::AuthData::Password(auth);
+            encryption.bootstrap_cross_signing(Some(auth)).await?;
+        }
+        println!("our device is signed by its owner");
+    }
     let response = client.sync_once(SyncSettings::default()).await?;
     let room = client
         .get_room(<&RoomId>::try_from(room_id.as_str())?)
@@ -55,7 +74,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
     }
-    let join = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), Some(config));
+    let accept_from = match env::var("TRUST").as_deref() {
+        Ok("cross-signed") => KeyTrust::CrossSigned,
+        Ok("verified") => KeyTrust::Verified,
+        _ => KeyTrust::Any,
+    };
+    let trust = Trust {
+        accept_from,
+        ..Trust::default()
+    };
+    let join = vermiculatum_matrix_sdk::join_with(&room, Slot::room_call(), Some(config), trust);
     let mut call = Box::pin(join).await?;
     let stay = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(stay);
