@@ -404,7 +404,11 @@ impl MatrixClient for SdkClient {
             .client
             .get_room(<&RoomId>::try_from(room_id)?)
             .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
-        let response = room.send_raw(event_type, content).await?;
+        // As with state events, when to try again is for the caller.
+        let response = room
+            .send_raw(event_type, content)
+            .with_request_config(RequestConfig::new().disable_retry())
+            .await?;
         Ok(response.response.event_id.to_string())
     }
 

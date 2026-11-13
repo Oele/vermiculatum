@@ -248,6 +248,10 @@ async fn connect(
     // LiveKit's native SDKs send the token in a header, browsers in the
     // URL. An SFU behind a relay that only passes the URL on needs the
     // latter, and an SFU reached directly accepts both.
+    // `HEADER_ONLY` is for checking that a relay passes the header on.
+    if env::var_os("HEADER_ONLY").is_some() {
+        return Room::connect(&sfu.url, &sfu.jwt, options).await;
+    }
     let separator = if sfu.url.contains('?') { '&' } else { '?' };
     let url = format!("{}{separator}access_token={}", sfu.url, sfu.jwt);
     Room::connect(&url, &sfu.jwt, options).await
