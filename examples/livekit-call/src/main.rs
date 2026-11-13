@@ -1,6 +1,7 @@
 //! A call with media: vermiculatum does the Matrix side, LiveKit's SDK the
 //! rest. It publishes a moving test picture and counts the video frames it
-//! gets from the others.
+//! gets from the others, on its own SFU and on those of members who
+//! publish elsewhere.
 //!
 //! Takes `HOMESERVER`, `USERNAME`, `PASSWORD` and `ROOM_ID` from the
 //! environment, and optionally `SECONDS`, how long to stay in the call. With
@@ -8,6 +9,7 @@
 
 #![recursion_limit = "256"]
 
+use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::time::Duration;
@@ -75,28 +77,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
         ..KeyProviderOptions::default()
     });
-    let mut options = RoomOptions::default();
-    // Not every SFU has the newer signalling that goes with a single peer
-    // connection, and the SDK does not fall back by itself everywhere.
-    options.single_peer_connection = false;
-    if encrypted {
-        options.encryption = Some(E2eeOptions {
-            encryption_type: EncryptionType::Gcm,
-            key_provider: key_provider.clone(),
-        });
-    }
+    let options = room_options(encrypted.then_some(&key_provider));
     let mut sfu = call.own_sfu().await?;
     // For finding out what stands between us and an SFU: go to it directly.
     if let Ok(url) = env::var("SFU_URL") {
         sfu.url = url;
     }
     println!("connecting to the SFU at {}", sfu.url);
-    // LiveKit's native SDKs send the token in a header, browsers in the
-    // URL. An SFU behind a relay that only passes the URL on needs the
-    // latter, and an SFU reached directly accepts both.
-    let separator = if sfu.url.contains('?') { '&' } else { '?' };
-    let url = format!("{}{separator}access_token={}", sfu.url, sfu.jwt);
-    let (room, mut room_events) = Room::connect(&url, &sfu.jwt, options).await?;
+    let own_url = sfu.url.clone();
+    let (room, mut room_events) = connect(&sfu, options).await?;
     println!("connected as {}", room.local_participant().identity());
 
     let source = NativeVideoSource::new(
@@ -121,6 +110,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stay = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(stay);
     let mut own_key_index = None;
+    let mut other_sfus = HashSet::new();
+    let mut elsewhere = Vec::new();
     loop {
         // What we send is encrypted with the key of the index its cryptor
         // is at, and LiveKit leaves moving that along to us: without it
@@ -142,6 +133,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         .map(|m| format!("{} {} {:?}", m.user_id, m.device_id, m.format))
                         .collect();
                     println!("in the call: {devices:?}");
+                    // Members of other homeservers publish on SFUs of their
+                    // own, where their media has to be fetched.
+                    for member in &members {
+                        let sfu = match call.sfu_of(member).await {
+                            Ok(Some(sfu)) => sfu,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                println!("no way into the SFU of {}: {error}", member.user_id);
+                                continue;
+                            }
+                        };
+                        if sfu.url != own_url && other_sfus.insert(sfu.url.clone()) {
+                            println!("{} publishes on {}", member.user_id, sfu.url);
+                            let options = room_options(encrypted.then_some(&key_provider));
+                            match connect(&sfu, options).await {
+                                Ok((room, events)) => {
+                                    println!("connected there as {}", room.local_participant().identity());
+                                    elsewhere.push((room, tokio::spawn(watch(events))));
+                                }
+                                Err(error) => {
+                                    println!("could not connect there: {error}");
+                                    other_sfus.remove(&sfu.url);
+                                }
+                            }
+                        }
+                    }
                 }
                 Some(Event::Key(key)) => {
                     println!(
@@ -192,12 +209,69 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     picture.abort();
+    for (room, watching) in elsewhere {
+        watching.abort();
+        room.close().await?;
+    }
     room.close().await?;
     let end = call.leave().await;
     println!("left: {end:?}");
     sync.abort();
     client.matrix_auth().logout().await?;
     Ok(())
+}
+
+fn room_options(key_provider: Option<&KeyProvider>) -> RoomOptions {
+    let mut options = RoomOptions::default();
+    // Not every SFU has the newer signalling that goes with a single peer
+    // connection, and the SDK does not fall back by itself everywhere.
+    options.single_peer_connection = false;
+    options.encryption = key_provider.map(|key_provider| E2eeOptions {
+        encryption_type: EncryptionType::Gcm,
+        key_provider: key_provider.clone(),
+    });
+    options
+}
+
+type RoomEvents = tokio::sync::mpsc::UnboundedReceiver<RoomEvent>;
+
+async fn connect(
+    sfu: &vermiculatum_matrix_sdk::SfuAccess,
+    options: RoomOptions,
+) -> Result<(Room, RoomEvents), livekit::RoomError> {
+    // LiveKit's native SDKs send the token in a header, browsers in the
+    // URL. An SFU behind a relay that only passes the URL on needs the
+    // latter, and an SFU reached directly accepts both.
+    let separator = if sfu.url.contains('?') { '&' } else { '?' };
+    let url = format!("{}{separator}access_token={}", sfu.url, sfu.jwt);
+    Room::connect(&url, &sfu.jwt, options).await
+}
+
+/// Reports what comes in on an SFU that we only listen on.
+async fn watch(mut events: RoomEvents) {
+    while let Some(event) = events.recv().await {
+        match event {
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Video(track),
+                participant,
+                ..
+            } => {
+                println!("video track from {} on its own SFU", participant.identity());
+                tokio::spawn(count_frames(
+                    participant.identity().to_string(),
+                    NativeVideoStream::new(track.rtc_track()),
+                ));
+            }
+            RoomEvent::E2eeStateChanged { participant, state } => {
+                println!("encryption of {}: {state:?}", participant.identity());
+            }
+            RoomEvent::Disconnected { reason } => {
+                println!("disconnected from the other SFU: {reason:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Feeds the source a picture whose colours shift, fifteen times a second.
