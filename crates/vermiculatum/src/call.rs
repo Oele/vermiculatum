@@ -22,7 +22,7 @@ use crate::notification::{self, Notification};
 use crate::room_state::{self, MemberEvent};
 use crate::sticky::{self, Roster, StickyEvent};
 use crate::upkeep::{self, Request, Response, Status, Upkeep};
-use crate::{Format, Member, Slot, Transport, livekit};
+use crate::{Format, Member, Slot, SlotState, Transport, livekit};
 
 /// A clock and a timer, which this crate does not have of its own so that it
 /// runs anywhere.
@@ -55,12 +55,16 @@ pub struct Config {
 
 /// Something the application may want to know about the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// Our membership stands differently.
     Status(Status),
     /// The devices in the call are now these, longest in the call first. Our
     /// own is among them once others can see it.
     Members(Vec<Member>),
+    /// The slot was closed while our membership was in sticky events,
+    /// which only count in an open slot: the call is being left.
+    SlotClosed,
     /// A key for the media layer.
     Key(MediaKey),
 }
@@ -91,6 +95,7 @@ enum Input {
     RoomState(Vec<MemberEvent>),
     Sticky(Vec<StickyEvent>),
     Redacted(String),
+    Slot(Option<Value>),
     KeyMessage {
         sender: String,
         sender_device: Option<String>,
@@ -129,6 +134,17 @@ impl Handle {
     /// room.
     pub fn sticky_events(&self, events: Vec<StickyEvent>) {
         self.send(Input::Sticky(events));
+    }
+
+    /// Tells the call the content of the slot event of its slot: the state
+    /// event of type [`crate::SLOT_EVENT_TYPE`] with the slot ID for its
+    /// state key, or `None` if the room has none. Call this at the start
+    /// and whenever it changes.
+    ///
+    /// While the slot is closed, memberships in sticky events do not count,
+    /// and a call that sends its own that way leaves.
+    pub fn slot_event(&self, content: Option<Value>) {
+        self.send(Input::Slot(content));
     }
 
     /// Tells the call that an event of the room was redacted, which ends a
@@ -212,6 +228,14 @@ pub fn start<C: MatrixClient, R: Runtime>(
 /// The answer to a membership request, and the ID and content of the
 /// sticky event it sent if it sent one.
 type Performed = (Response, Option<(String, Value)>);
+
+/// What the application has told the call of its room.
+#[derive(Default)]
+struct Seen {
+    roster: Roster,
+    slot_state: SlotState,
+    room_state: Vec<MemberEvent>,
+}
 
 /// Our own device in the call.
 struct Own {
@@ -316,8 +340,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         mut inputs: UnboundedReceiver<Input>,
     ) -> Result<(), Error<C::Error>> {
         let format = upkeep.format();
-        let mut roster = Roster::default();
-        let mut room_state = Vec::new();
+        let mut seen = Seen::default();
         let mut members = Vec::new();
         let mut status = None;
         let mut upkeep_request = pin!(Fuse::terminated());
@@ -327,7 +350,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             let now_ms = self.runtime.now_ms();
 
             // Memberships lapse by themselves, so look at them every time.
-            let current = self.members(&mut roster, &room_state, now_ms);
+            let current = self.members(&mut seen, now_ms);
             if current != members {
                 members = current;
                 if let Some(keys) = &mut keys {
@@ -338,22 +361,21 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             let ours = members.iter().find(|m| own.is(m, format));
             match ours {
                 Some(ours) => upkeep.own_membership_seen(&ours.event_id, ours.created_ts),
+                // In a closed slot nobody is seen, which says nothing of
+                // whether our event is still there.
+                None if seen.slot_state == SlotState::Closed => {}
                 None => upkeep.own_membership_missing(),
             }
-            // Telling the room is for whoever is first in the call, once
-            // the room has the membership we sent, and nobody's job when
-            // there are others.
-            if announcement.is_some() {
-                let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
-                if members.len() > usize::from(ours.is_some()) {
-                    announcement = None;
-                } else if let (Some(ours), true) = (ours, upkeep.is_joined())
-                    && let Some((kind, intent)) = announcement.take()
-                {
-                    let content =
-                        Notification::new(&self.slot, kind, intent, &ours.event_id, now_ms);
-                    notification_request.set(self.notify(content).fuse());
-                }
+            let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
+            let content = self.announcement(
+                &mut announcement,
+                &members,
+                ours,
+                upkeep.is_joined(),
+                now_ms,
+            );
+            if let Some(content) = content {
+                notification_request.set(self.notify(content).fuse());
             }
             let mut wake_at = members.iter().map(|member| member.expires_ts).min();
             let mut wake_by = |at: Option<u64>| wake_at = wake_at.min(at).or(wake_at).or(at);
@@ -395,7 +417,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 outcome = upkeep_request => {
                     let now_ms = self.runtime.now_ms();
                     let outcome = outcome.map(|(response, sent)| {
-                        roster.extend(sent.map(|sent| own.sent(sent, now_ms)));
+                        seen.roster.extend(sent.map(|sent| own.sent(sent, now_ms)));
                         response
                     });
                     upkeep.handle(now_ms, outcome);
@@ -406,27 +428,67 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     }
                 }
                 () = notification_request => {}
-                input = inputs.next() => match input {
-                    Some(Input::RoomState(events)) => room_state = events,
-                    Some(Input::Sticky(events)) => roster.extend(events),
-                    Some(Input::Redacted(event_id)) => roster.redact(&event_id),
-                    Some(Input::KeyMessage { sender, sender_device, content }) => {
-                        if let Some(keys) = &mut keys {
-                            keys.receive(&sender, sender_device.as_deref(), &content);
-                        }
-                    }
-                    Some(Input::Leave) | None => upkeep.leave(),
-                },
+                input = inputs.next() => {
+                    self.input(input, &mut seen, &mut upkeep, keys.as_mut());
+                }
                 () = sleep.fuse() => {}
             }
         }
     }
 
+    /// Takes in what the application tells the call.
+    fn input(
+        &self,
+        input: Option<Input>,
+        seen: &mut Seen,
+        upkeep: &mut Upkeep,
+        keys: Option<&mut KeyManager>,
+    ) {
+        match input {
+            Some(Input::RoomState(events)) => seen.room_state = events,
+            Some(Input::Sticky(events)) => seen.roster.extend(events),
+            Some(Input::Redacted(event_id)) => seen.roster.redact(&event_id),
+            Some(Input::Slot(content)) => {
+                let slot_state = self.slot.state(content.as_ref());
+                // Sync may bring the same event more than once.
+                if slot_state == seen.slot_state {
+                    return;
+                }
+                seen.slot_state = slot_state;
+                debug!(?slot_state, "the slot");
+                // Nobody counts us in a closed slot, so say so properly
+                // instead of joining over and over.
+                if seen.slot_state == SlotState::Closed && upkeep.format() == Format::Sticky {
+                    self.emit(Event::SlotClosed);
+                    upkeep.leave();
+                }
+            }
+            Some(Input::KeyMessage {
+                sender,
+                sender_device,
+                content,
+            }) => {
+                if let Some(keys) = keys {
+                    keys.receive(&sender, sender_device.as_deref(), &content);
+                }
+            }
+            Some(Input::Leave) | None => upkeep.leave(),
+        }
+    }
+
     /// The devices in the call at `now_ms`, longest in the call first. A
     /// device with a membership in both formats counts by its sticky one.
-    fn members(&self, roster: &mut Roster, room_state: &[MemberEvent], now_ms: u64) -> Vec<Member> {
+    fn members(&self, seen: &mut Seen, now_ms: u64) -> Vec<Member> {
+        let Seen {
+            roster,
+            slot_state,
+            room_state,
+        } = seen;
         let mut members = roster.members(&self.slot, now_ms);
-        let in_state = room_state::memberships(room_state, &self.slot, now_ms);
+        if *slot_state == SlotState::Closed {
+            members.clear();
+        }
+        let in_state = room_state::memberships(&*room_state, &self.slot, now_ms);
         let sticky = members.len();
         for member in in_state.into_iter().map(Member::from) {
             let same = |m: &Member| m.user_id == member.user_id && m.device_id == member.device_id;
@@ -436,6 +498,32 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         }
         members.sort_by(|a, b| (a.created_ts, &a.event_id).cmp(&(b.created_ts, &b.event_id)));
         members
+    }
+
+    /// The notification to send now, if any. Telling the room is for
+    /// whoever is first in the call, once the room has the membership we
+    /// sent (`ours`), and nobody's job when there are others.
+    fn announcement(
+        &self,
+        announcement: &mut Option<(notification::Kind, Option<String>)>,
+        members: &[Member],
+        ours: Option<&Member>,
+        joined: bool,
+        now_ms: u64,
+    ) -> Option<Notification> {
+        if members.len() > usize::from(ours.is_some()) {
+            *announcement = None;
+        }
+        let ours = ours.filter(|_| joined)?;
+        let (kind, intent) = announcement.take()?;
+        let slot = &self.slot;
+        Some(Notification::new(
+            slot,
+            kind,
+            intent,
+            &ours.event_id,
+            now_ms,
+        ))
     }
 
     /// Hands the application the keys that are ready. Returns the key

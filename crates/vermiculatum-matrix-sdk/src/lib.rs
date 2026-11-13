@@ -199,6 +199,84 @@ impl SyncMemberEvent {
     }
 }
 
+/// A slot event as sync delivers it.
+#[derive(Deserialize)]
+struct SyncSlotEvent {
+    state_key: String,
+    content: Value,
+}
+
+/// The event under the name it has until MSC4143 is part of the spec.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct UnstableSlot(SyncSlotEvent);
+
+impl SyncEvent for UnstableSlot {
+    const KIND: HandlerKind = HandlerKind::State;
+    const TYPE: Option<&'static str> = Some(vermiculatum::SLOT_EVENT_TYPE);
+    type IsPrefix = False;
+}
+
+/// The event under the name it has after.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct StableSlot(SyncSlotEvent);
+
+impl SyncEvent for StableSlot {
+    const KIND: HandlerKind = HandlerKind::State;
+    const TYPE: Option<&'static str> = Some(vermiculatum::STABLE_SLOT_EVENT_TYPE);
+    type IsPrefix = False;
+}
+
+/// The content of the slot event of a slot as the client has it from sync,
+/// under either name of the event. `None` if the room has none.
+async fn slot_event(room: &Room, slot: &Slot) -> Result<Option<Value>, Error> {
+    for event_type in [
+        vermiculatum::SLOT_EVENT_TYPE,
+        vermiculatum::STABLE_SLOT_EVENT_TYPE,
+    ] {
+        let event_type = StateEventType::from(event_type);
+        let event = room.get_state_event(event_type, &slot.slot_id()).await?;
+        if let Some(RawAnySyncOrStrippedState::Sync(raw)) = event
+            && let Ok(event) = raw.deserialize_as_unchecked::<SyncSlotEvent>()
+        {
+            return Ok(Some(event.content));
+        }
+    }
+    Ok(None)
+}
+
+/// Opens a slot in a room, which is what lets memberships in sticky events
+/// count there for clients that go by slots. `encrypted` says whether media
+/// in it is to be encrypted with a key per member.
+///
+/// Takes the power level for state events of
+/// [`vermiculatum::SLOT_EVENT_TYPE`], which ordinary members do not have
+/// unless the room gives it to them.
+pub async fn open_slot(room: &Room, slot: &Slot, encrypted: bool) -> Result<(), Error> {
+    send_slot_event(room, slot, slot.open_content(encrypted)).await
+}
+
+/// Closes a slot in a room: memberships in sticky events no longer count
+/// there.
+pub async fn close_slot(room: &Room, slot: &Slot) -> Result<(), Error> {
+    send_slot_event(room, slot, slot.closed_content()).await
+}
+
+async fn send_slot_event(room: &Room, slot: &Slot, content: Value) -> Result<(), Error> {
+    let client = SdkClient::new(room.client()).ok_or(Error::NotLoggedIn)?;
+    let event_type = vermiculatum::SLOT_EVENT_TYPE;
+    client
+        .send_state_event(
+            room.room_id().as_str(),
+            event_type,
+            &slot.slot_id(),
+            content,
+        )
+        .await?;
+    Ok(())
+}
+
 /// A sticky membership event as sync delivers it, in the timeline or in the
 /// section of its own.
 #[derive(Deserialize)]
@@ -405,7 +483,8 @@ pub async fn join_with(
     // The handlers go in first, so that nothing falls between what the
     // store has now and what sync brings next.
     let members = Arc::new(Mutex::new(HashMap::new()));
-    let handlers = watch(room, &members, &handle, trust.accept_from);
+    let handlers = watch(room, &slot, &members, &handle, trust.accept_from);
+    handle.slot_event(slot_event(room, &slot).await?);
     // The sticky events from before what sync shows of the room. A
     // homeserver without them has none to give.
     match sdk_client.sticky_events(room.room_id().as_str()).await {
@@ -437,6 +516,7 @@ pub async fn join_with(
 /// what this returns is kept.
 fn watch(
     room: &Room,
+    slot: &Slot,
     members: &Arc<MemberState>,
     handle: &Handle,
     accept_from: KeyTrust,
@@ -502,7 +582,27 @@ fn watch(
             async {}
         }
     });
+    let unstable_slot_handler = client.add_room_event_handler(room.room_id(), {
+        let (slot_id, handle) = (slot.slot_id(), handle.clone());
+        move |event: UnstableSlot| {
+            if event.0.state_key == slot_id {
+                handle.slot_event(Some(event.0.content));
+            }
+            ready(())
+        }
+    });
+    let stable_slot_handler = client.add_room_event_handler(room.room_id(), {
+        let (slot_id, handle) = (slot.slot_id(), handle.clone());
+        move |event: StableSlot| {
+            if event.0.state_key == slot_id {
+                handle.slot_event(Some(event.0.content));
+            }
+            ready(())
+        }
+    });
     [
+        unstable_slot_handler,
+        stable_slot_handler,
         member_handler,
         room_member_handler,
         key_handler,

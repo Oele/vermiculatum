@@ -32,5 +32,5 @@ pub mod upkeep;
 
 pub use client::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient};
 pub use member::{Format, Member};
-pub use slot::Slot;
+pub use slot::{PER_MEMBER_ENCRYPTION, SLOT_EVENT_TYPE, STABLE_SLOT_EVENT_TYPE, Slot, SlotState};
 pub use transport::Transport;

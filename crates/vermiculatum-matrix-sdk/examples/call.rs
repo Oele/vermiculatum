@@ -7,7 +7,8 @@
 //! battery runs out. With `STICKY` set its membership goes out as sticky
 //! events instead of room state. `TRUST` set to `cross-signed` or `verified`
 //! says whose media keys it takes, and with `CROSS_SIGN` set it signs its
-//! own device first.
+//! own device first. `SLOT` set to `open` or `closed` has it open or close
+//! the slot of the call before it joins, which takes the right to.
 
 #![recursion_limit = "256"]
 
@@ -74,6 +75,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
     }
+    match env::var("SLOT").as_deref() {
+        Ok("open") => vermiculatum_matrix_sdk::open_slot(&room, &Slot::room_call(), false).await?,
+        Ok("closed") => vermiculatum_matrix_sdk::close_slot(&room, &Slot::room_call()).await?,
+        _ => {}
+    }
     let accept_from = match env::var("TRUST").as_deref() {
         Ok("cross-signed") => KeyTrust::CrossSigned,
         Ok("verified") => KeyTrust::Verified,
@@ -110,6 +116,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 &key.key[..4],
                 key.livekit_identities,
             ),
+            Some(Event::SlotClosed) => println!("the slot was closed"),
+            Some(_) => {}
             None => break,
         }
     }

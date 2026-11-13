@@ -97,6 +97,7 @@ async fn call(
                 key.user_id,
                 key.device_id,
             )),
+            _ => {}
         }
     }
 

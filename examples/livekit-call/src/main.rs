@@ -184,6 +184,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         own_key_index = Some(i32::from(key.index));
                     }
                 }
+                Some(_) => {}
                 None => break,
             },
             event = room_events.recv() => match event {

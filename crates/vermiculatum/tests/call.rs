@@ -1019,3 +1019,50 @@ fn sees_members_in_both_formats_and_exchanges_keys_with_them() {
         )]
     );
 }
+
+#[test]
+fn sticky_members_do_not_count_in_a_closed_slot() {
+    let world = World::new();
+    // In room state ourselves, so that the slot does not concern us.
+    let (handle, mut events, call) = start(&world, None);
+    let mut call = pin!(call);
+    let slot = Slot::room_call();
+    let join = sticky::join_content("@a:example.com", "A", "ida", &slot, &[], None);
+    world.stick("@a:example.com", world.now.get(), join);
+    handle.sticky_events(world.sticky.borrow().clone());
+    handle.room_state(vec![other("@b:example.com", "B", world.now.get())]);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    let count = |events: &mut Events| member_lists(&drain(events)).last().map(|m| m.len());
+    assert_eq!(count(&mut events), Some(2));
+
+    handle.slot_event(Some(slot.closed_content()));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert_eq!(count(&mut events), Some(1));
+    // We stay: memberships in room state are not the slot's business.
+    assert!(world.joined());
+
+    handle.slot_event(Some(slot.open_content(true)));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert_eq!(count(&mut events), Some(2));
+    handle.slot_event(None);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert_eq!(count(&mut events), None);
+}
+
+#[test]
+fn leaves_a_slot_that_is_closed_when_its_membership_is_sticky() {
+    let world = World::new();
+    let (handle, mut events, call) = start_sticky(&world, None);
+    let mut call = pin!(call);
+    handle.slot_event(Some(Slot::room_call().open_content(false)));
+    assert!(pass(&world, &mut call, 20_000).is_none());
+    assert_eq!(world.sticky_members().len(), 1);
+    drain(&mut events);
+
+    handle.slot_event(Some(Slot::room_call().closed_content()));
+    assert!(matches!(pass(&world, &mut call, 1_000), Some(Ok(()))));
+    assert_eq!(world.sticky_members(), []);
+    let events = drain(&mut events);
+    assert!(events.contains(&Event::SlotClosed));
+    assert_eq!(statuses(&events), [Status::Leaving, Status::Left]);
+}

@@ -31,6 +31,10 @@ What is there:
   device that vanished;
 - per-member media keys, sent to the other members' devices in Olm-encrypted
   to-device messages, and replaced as members come and go;
+- slots (`org.matrix.msc4143.rtc.slot`): sticky memberships do not count
+  in a closed slot and a call that sends its own that way leaves it, and a
+  slot can be opened and closed. A room without a slot event is treated as
+  deployed clients treat it: memberships count;
 - telling the room that a call has started, so that other clients ring or
   notify (MSC4075);
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
@@ -44,8 +48,6 @@ What is not:
   more than a membership in room state does, and Element Call takes them;
 - reading sticky memberships that others sent encrypted: untested, for want
   of a client that sends them;
-- opening and closing slots (`m.rtc.slot`): a sticky membership counts
-  whatever the slot says;
 - replacing keys on a schedule.
 
 ## Use
