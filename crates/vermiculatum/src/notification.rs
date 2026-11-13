@@ -24,8 +24,7 @@ pub const MAX_LIFETIME_MS: u64 = 2 * 60 * 1000;
 const MAX_SENDER_TS_AHEAD_MS: u64 = 20_000;
 
 /// How insistent a notification is meant to be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Ring, as for a phone call.
     Ring,
@@ -54,10 +53,10 @@ pub struct Notification {
     /// Who it is for.
     #[serde(rename = "m.mentions")]
     pub mentions: Mentions,
-    /// How insistent it is meant to be. Newer clients decide that for
-    /// themselves, older ones do not ring without it.
+    /// How insistent it is meant to be: see [`Notification::kind`]. Newer
+    /// clients decide that for themselves, older ones do not ring without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notification_type: Option<Kind>,
+    pub notification_type: Option<String>,
     /// What kind of call it is: `audio` or `video`.
     #[serde(
         rename = "m.call.intent",
@@ -94,7 +93,13 @@ impl Notification {
                 room: true,
                 user_ids: Vec::new(),
             },
-            notification_type: Some(kind),
+            notification_type: Some(
+                match kind {
+                    Kind::Ring => "ring",
+                    Kind::Notification => "notification",
+                }
+                .to_owned(),
+            ),
             intent,
             sender_ts: now_ms,
             lifetime: DEFAULT_LIFETIME_MS,
@@ -108,6 +113,16 @@ impl Notification {
     /// Reads the content of a notification event.
     pub fn parse(content: &Value) -> Result<Self, serde_json::Error> {
         Self::deserialize(content)
+    }
+
+    /// How insistent the notification is meant to be, if it says so in a
+    /// way we know.
+    pub fn kind(&self) -> Option<Kind> {
+        match self.notification_type.as_deref()? {
+            "ring" => Some(Kind::Ring),
+            "notification" => Some(Kind::Notification),
+            _ => None,
+        }
     }
 
     /// The membership event the notification refers to, if it says.
@@ -127,7 +142,7 @@ impl Notification {
             self.sender_ts
         };
         basis
-            .saturating_add(self.lifetime)
+            .saturating_add(self.lifetime.min(MAX_LIFETIME_MS))
             .min(now_ms.saturating_add(MAX_LIFETIME_MS))
     }
 
@@ -183,10 +198,17 @@ mod tests {
         assert!(notification.is_for("@me:x", "@them:x", 1000, 2000));
         assert!(!notification.is_for("@other:x", "@them:x", 1000, 2000));
         assert!(!notification.is_for("@me:x", "@me:x", 1000, 2000));
-        // Never good for more than two minutes from now, and gone after
-        // its lifetime.
-        assert_eq!(notification.expires_ts(1000, 2000), 122_000);
-        assert!(!notification.is_for("@me:x", "@them:x", 1000, 601_000));
+        // Never good for more than two minutes, whatever it says.
+        assert_eq!(notification.expires_ts(1000, 2000), 121_000);
+        assert!(notification.is_for("@me:x", "@them:x", 1000, 120_000));
+        assert!(!notification.is_for("@me:x", "@them:x", 1000, 121_000));
+        // A kind we do not know is no reason to ignore it.
+        assert_eq!(notification.kind(), None);
+        let mut odd = content.clone();
+        odd["notification_type"] = json!("shout");
+        assert_eq!(Notification::parse(&odd).unwrap().kind(), None);
+        odd["notification_type"] = json!("ring");
+        assert_eq!(Notification::parse(&odd).unwrap().kind(), Some(Kind::Ring));
         // A sender whose clock runs ahead is held to its homeserver's.
         let early = Notification {
             sender_ts: 500_000,

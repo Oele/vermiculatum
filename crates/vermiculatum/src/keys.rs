@@ -37,6 +37,9 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
+/// The longest to wait before trying again to send a key.
+const MAX_RETRY_MS: u64 = 60_000;
+
 /// How many keys to hold on to for members we have not seen join yet.
 const MAX_UNMATCHED: usize = 128;
 
@@ -152,6 +155,10 @@ pub struct KeyManager {
     sending: Option<Vec<Recipient>>,
     use_at: Option<u64>,
     retry_at: u64,
+    /// How many sends in a row did not reach everyone.
+    failures: u32,
+    /// The next key that goes out has to be a new one.
+    rotate_next: bool,
     received: Vec<Received>,
     ready: VecDeque<MediaKey>,
 }
@@ -179,6 +186,8 @@ impl KeyManager {
             sending: None,
             use_at: None,
             retry_at: 0,
+            failures: 0,
+            rotate_next: false,
             received: Vec::new(),
             ready: VecDeque::new(),
         }
@@ -187,11 +196,10 @@ impl KeyManager {
     /// Tells the manager whether our own membership is in place. Keys are
     /// only handed out while it is.
     pub fn set_joined(&mut self, joined: bool) {
-        if joined && !self.joined {
-            // Whoever had our key may have dropped it when we went away.
-            if let Some(outbound) = &mut self.outbound {
-                outbound.shared_with.clear();
-            }
+        if joined && !self.joined && self.outbound.is_some() {
+            // Whoever had our key may have dropped it when we went away,
+            // and who left meanwhile must not keep one that works.
+            self.rotate_next = true;
         }
         self.joined = joined;
     }
@@ -199,6 +207,9 @@ impl KeyManager {
     /// Tells the manager who is in the call now. Our own membership may be
     /// among them; it is ignored.
     pub fn set_memberships(&mut self, memberships: &[Membership]) {
+        // New faces, new chances for what could not be sent before.
+        self.failures = 0;
+        self.retry_at = 0;
         self.members = memberships
             .iter()
             .filter(|m| !(m.user_id == self.own.user_id && m.device_id() == self.own.device_id))
@@ -331,7 +342,8 @@ impl KeyManager {
             .collect();
         let is_fresh = now_ms.saturating_sub(outbound.created_at) < self.config.rotation_grace_ms;
 
-        let recipients = if someone_left || !(newcomers.is_empty() || is_fresh) {
+        let rotate_next = std::mem::take(&mut self.rotate_next);
+        let recipients = if someone_left || rotate_next || !(newcomers.is_empty() || is_fresh) {
             self.rotate(now_ms);
             if everyone.is_empty() {
                 // Nobody to wait for.
@@ -340,6 +352,11 @@ impl KeyManager {
             }
             everyone
         } else if newcomers.is_empty() {
+            if !outbound.in_use && self.use_at.is_none() {
+                // A key that was never sent to anyone who is still here.
+                self.use_at = Some(now_ms);
+                return self.poll(now_ms);
+            }
             return Poll::Wait(self.use_at);
         } else {
             newcomers
@@ -363,17 +380,27 @@ impl KeyManager {
         Poll::Send(send)
     }
 
-    /// Reports whether the key message [`poll`](Self::poll) asked for was
-    /// sent.
-    pub fn sent(&mut self, now_ms: u64, succeeded: bool) {
+    /// Reports how sending the key message [`poll`](Self::poll) asked for
+    /// went: the recipients it did not reach, or `None` if it reached
+    /// nobody because the sending itself failed.
+    pub fn sent(&mut self, now_ms: u64, undelivered: Option<&[Device]>) {
         let (Some(recipients), Some(outbound)) = (self.sending.take(), &mut self.outbound) else {
             return;
         };
-        if !succeeded {
-            self.retry_at = now_ms + self.config.retry_ms;
-            return;
+        let reached = recipients
+            .into_iter()
+            .filter(|r| undelivered.is_some_and(|missed| !missed.contains(&r.device)));
+        outbound.shared_with.extend(reached);
+        if undelivered.is_some_and(<[Device]>::is_empty) {
+            self.failures = 0;
+        } else {
+            // Those it did not reach are tried again, ever more patiently.
+            let wait = self.config.retry_ms << self.failures.min(5);
+            self.retry_at = now_ms + wait.min(MAX_RETRY_MS);
+            self.failures += 1;
         }
-        outbound.shared_with.extend(recipients);
+        // The key is put to use even when it did not get everywhere: the
+        // one before it is in hands it should not be in.
         if !outbound.in_use && self.use_at.is_none() {
             self.use_at = Some(now_ms + self.config.use_key_delay_ms);
         }
@@ -520,7 +547,7 @@ mod tests {
             })
         );
         assert_eq!(manager.poll(100), Poll::Wait(None));
-        manager.sent(150, true);
+        manager.sent(150, Some(&[]));
         assert_eq!(manager.poll(150), Poll::Wait(None));
 
         // Only the newcomer gets it.
@@ -534,14 +561,14 @@ mod tests {
         let first = own_key(&mut manager, 0);
         manager.set_memberships(&[member("@a:x", "A", 1)]);
         send(&mut manager, 0);
-        manager.sent(0, true);
+        manager.sent(0, Some(&[]));
 
         manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
         let message = send(&mut manager, 20_000);
         assert_eq!(message.recipients.len(), 2);
         assert_eq!(message.content["media_key"]["index"], 1);
         // The new key is used a little after it was sent.
-        manager.sent(20_100, true);
+        manager.sent(20_100, Some(&[]));
         assert_eq!(manager.poll(20_100), Poll::Wait(Some(21_100)));
         let second = own_key(&mut manager, 21_100);
         assert_eq!(second.index, 1);
@@ -555,7 +582,7 @@ mod tests {
         own_key(&mut manager, 0);
         manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
         send(&mut manager, 0);
-        manager.sent(0, true);
+        manager.sent(0, Some(&[]));
 
         manager.set_memberships(&[member("@a:x", "A", 1)]);
         let message = send(&mut manager, 100);
@@ -563,7 +590,7 @@ mod tests {
         assert_eq!(message.content["media_key"]["index"], 1);
 
         // With the last one gone there is nobody to send the next key to.
-        manager.sent(100, true);
+        manager.sent(100, Some(&[]));
         manager.set_memberships(&[]);
         assert_eq!(own_key(&mut manager, 200).index, 2);
         assert_eq!(manager.poll(200), Poll::Wait(None));
@@ -575,7 +602,7 @@ mod tests {
         own_key(&mut manager, 0);
         manager.set_memberships(&[member("@a:x", "A", 1)]);
         send(&mut manager, 0);
-        manager.sent(0, true);
+        manager.sent(0, Some(&[]));
 
         manager.set_memberships(&[member("@a:x", "A", 50)]);
         let message = send(&mut manager, 100);
@@ -588,9 +615,57 @@ mod tests {
         own_key(&mut manager, 0);
         manager.set_memberships(&[member("@a:x", "A", 1)]);
         send(&mut manager, 0);
-        manager.sent(10, false);
+        manager.sent(10, None);
         assert_eq!(manager.poll(10), Poll::Wait(Some(3_010)));
         assert_eq!(send(&mut manager, 3_010).recipients, [device("@a:x", "A")]);
+    }
+
+    #[test]
+    fn sends_again_to_the_devices_a_key_did_not_reach() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
+        assert_eq!(send(&mut manager, 0).recipients.len(), 2);
+        manager.sent(10, Some(&[device("@b:x", "B")]));
+        assert_eq!(manager.poll(10), Poll::Wait(Some(3_010)));
+        assert_eq!(send(&mut manager, 3_010).recipients, [device("@b:x", "B")]);
+        // Ever more patiently.
+        manager.sent(3_020, Some(&[device("@b:x", "B")]));
+        assert_eq!(manager.poll(3_020), Poll::Wait(Some(9_020)));
+    }
+
+    #[test]
+    fn uses_a_new_key_even_if_it_reached_nobody_who_is_still_there() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
+        send(&mut manager, 0);
+        manager.sent(0, Some(&[]));
+
+        // B leaves, the new key does not get through to A, and A leaves.
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        assert_eq!(send(&mut manager, 100).content["media_key"]["index"], 1);
+        manager.sent(110, None);
+        manager.set_memberships(&[]);
+        assert_eq!(own_key(&mut manager, 1_110).index, 1);
+    }
+
+    #[test]
+    fn replaces_the_key_after_having_been_away() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
+        send(&mut manager, 0);
+        manager.sent(0, Some(&[]));
+
+        // Our membership drops and comes back, and B is gone meanwhile.
+        manager.set_joined(false);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        assert_eq!(manager.poll(100), Poll::Wait(None));
+        manager.set_joined(true);
+        let message = send(&mut manager, 200);
+        assert_eq!(message.recipients, [device("@a:x", "A")]);
+        assert_eq!(message.content["media_key"]["index"], 1);
     }
 
     #[test]

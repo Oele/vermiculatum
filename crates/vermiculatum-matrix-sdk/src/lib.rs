@@ -17,8 +17,9 @@ use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedState};
 use matrix_sdk::event_handler::{EventHandlerDropGuard, HandlerKind, SyncEvent};
 use matrix_sdk::executor::{JoinHandle, spawn};
-use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
+use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::{False, StateEventType};
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, UserId};
 use serde::Deserialize;
 use serde_json::Value;
 use vermiculatum::call::{self, Config, Events, Handle, Runtime};
@@ -59,7 +60,7 @@ pub struct Call {
     handle: Handle,
     events: Events,
     task: JoinHandle<Result<(), CallError>>,
-    _handlers: [EventHandlerDropGuard; 2],
+    _handlers: [EventHandlerDropGuard; 3],
 }
 
 impl Call {
@@ -141,8 +142,7 @@ impl Call {
     pub async fn ended(self) -> Result<(), CallError> {
         match self.task.await {
             Ok(end) => end,
-            // The executor is shutting down, and takes the call with it.
-            Err(_) => Ok(()),
+            Err(_) => Err(call::Error::Aborted),
         }
     }
 }
@@ -236,18 +236,25 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
         config,
     );
 
-    // The membership events of the room by state key, kept up by sync.
-    let members: HashMap<_, _> = member_state(room).await?.into_iter().collect();
-    handle.room_state(members.values().cloned().collect());
-    let members = Arc::new(Mutex::new(members));
+    // The membership events of the room by state key, kept up by sync. The
+    // handlers go in first, so that nothing falls between what the store
+    // has now and what sync brings next.
+    let members = Arc::new(Mutex::new(HashMap::new()));
     let member_handler = client.add_room_event_handler(room.room_id(), {
-        let handle = handle.clone();
+        let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
         move |event: SyncMemberEvent| {
             let (state_key, event) = event.into_parts();
-            let mut members = members.lock().expect("no panic while this is held");
-            members.insert(state_key, event);
-            handle.room_state(members.values().cloned().collect());
-            async {}
+            lock(&members).insert(state_key, event);
+            let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
+            async move { feed(&room, &members, &handle).await }
+        }
+    });
+    // Who is in the room decides whose membership of the call counts.
+    let room_member_handler = client.add_room_event_handler(room.room_id(), {
+        let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
+        move |_: SyncRoomMemberEvent| {
+            let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
+            async move { feed(&room, &members, &handle).await }
         }
     });
     let key_handler = client.add_event_handler({
@@ -262,6 +269,11 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
             async {}
         }
     });
+    for (state_key, event) in member_state(room).await? {
+        // What sync brought in the meantime is newer.
+        lock(&members).entry(state_key).or_insert(event);
+    }
+    feed(room, &members, &handle).await;
 
     Ok(Call {
         client: sdk_client,
@@ -273,9 +285,39 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
         task: spawn(call),
         _handlers: [
             client.event_handler_drop_guard(member_handler),
+            client.event_handler_drop_guard(room_member_handler),
             client.event_handler_drop_guard(key_handler),
         ],
     })
+}
+
+type MemberState = Mutex<HashMap<String, MemberEvent>>;
+
+fn lock(members: &MemberState) -> std::sync::MutexGuard<'_, HashMap<String, MemberEvent>> {
+    members.lock().expect("no panic while this is held")
+}
+
+/// Tells a call the membership events of the room, without those of users
+/// who are known not to be in the room anymore: a kick or a leave does not
+/// take the call membership along.
+async fn feed(room: &Room, members: &MemberState, handle: &Handle) {
+    let events: Vec<_> = lock(members).values().cloned().collect();
+    let mut counting = Vec::new();
+    for event in events {
+        let gone = match <&UserId>::try_from(event.sender.as_str()) {
+            // Not knowing a member is no sign of anything: the client may
+            // just not have loaded it.
+            Ok(user_id) => matches!(
+                room.get_member_no_sync(user_id).await,
+                Ok(Some(member)) if *member.membership() != MembershipState::Join
+            ),
+            Err(_) => true,
+        };
+        if !gone {
+            counting.push(event);
+        }
+    }
+    handle.room_state(counting);
 }
 
 /// The call membership events in the state of a room, as the client has them

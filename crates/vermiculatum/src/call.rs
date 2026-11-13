@@ -74,6 +74,10 @@ pub enum Error<E: ClientError> {
     /// homeserver offers none.
     #[error("no LiveKit transport to publish on")]
     NoTransport,
+    /// The task that ran the call was cut short, by a panic or by its
+    /// executor shutting down. Never the outcome of the call's own future.
+    #[error("the call was cut short")]
+    Aborted,
     /// The membership could not be put in place, kept or ended.
     #[error("the membership failed: {0:?}")]
     Membership(ErrorKind),
@@ -160,6 +164,7 @@ pub fn start<C: MatrixClient, R: Runtime>(
         room_id,
         slot,
         events: event_sender,
+        request_timeout_ms: config.upkeep.request_timeout_ms,
     };
     (Handle { inputs }, events, call.run(config, input_receiver))
 }
@@ -171,6 +176,7 @@ struct Call<C, R> {
     slot: Slot,
     state_key: String,
     events: UnboundedSender<Event>,
+    request_timeout_ms: u64,
 }
 
 impl<C: MatrixClient, R: Runtime> Call<C, R> {
@@ -231,25 +237,32 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             let current = room_state::memberships(&room_state, &self.slot, now_ms);
             if current != members {
                 members = current;
-                let ours = members
-                    .iter()
-                    .find(|m| m.user_id == own.user_id && m.device_id() == own.device_id);
-                if let Some(ours) = ours {
-                    upkeep.own_membership_seen(ours.created_ts);
-                }
-                // Telling the room is for whoever is first in the call, and
-                // nobody's job once there are others.
-                if members.len() > usize::from(ours.is_some()) {
-                    announcement = None;
-                } else if let (Some(ours), Some((kind, intent))) = (ours, announcement.take()) {
-                    let content =
-                        Notification::new(&self.slot, kind, intent, &ours.event_id, now_ms);
-                    notification_request.set(self.notify(content).fuse());
-                }
                 if let Some(keys) = &mut keys {
                     keys.set_memberships(&members);
                 }
                 self.emit(Event::Members(members.clone()));
+            }
+            let ours = members
+                .iter()
+                .find(|m| m.user_id == own.user_id && m.device_id() == own.device_id);
+            match ours {
+                Some(ours) => upkeep.own_membership_seen(&ours.event_id, ours.created_ts),
+                None => upkeep.own_membership_missing(),
+            }
+            // Telling the room is for whoever is first in the call, once
+            // the room has the membership we sent, and nobody's job when
+            // there are others.
+            if announcement.is_some() {
+                let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
+                if members.len() > usize::from(ours.is_some()) {
+                    announcement = None;
+                } else if let (Some(ours), true) = (ours, upkeep.is_joined())
+                    && let Some((kind, intent)) = announcement.take()
+                {
+                    let content =
+                        Notification::new(&self.slot, kind, intent, &ours.event_id, now_ms);
+                    notification_request.set(self.notify(content).fuse());
+                }
             }
             let mut wake_at = members.iter().map(Membership::expires_ts).min();
             let mut wake_by = |at: Option<u64>| wake_at = wake_at.min(at).or(wake_at).or(at);
@@ -297,9 +310,9 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             };
             select_biased! {
                 outcome = upkeep_request => upkeep.handle(self.runtime.now_ms(), outcome),
-                succeeded = key_request => {
+                undelivered = key_request => {
                     if let Some(keys) = &mut keys {
-                        keys.sent(self.runtime.now_ms(), succeeded);
+                        keys.sent(self.runtime.now_ms(), undelivered.as_deref());
                     }
                 }
                 () = notification_request => {}
@@ -334,8 +347,35 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     }
 
     async fn perform(&self, request: Request) -> Result<Response, ErrorKind> {
-        let outcome = match request {
-            Request::ScheduleDelayedLeave { delay_ms } => self
+        let timeout_ms = match &request {
+            Request::UpdateDelayedLeave {
+                timeout_ms: Some(timeout_ms),
+                ..
+            } => *timeout_ms,
+            _ => self.request_timeout_ms,
+        };
+        let answer = pin!(self.request(request));
+        let timeout = pin!(self.runtime.sleep(timeout_ms));
+        let outcome = match select(answer, timeout).await {
+            Either::Left((outcome, _)) => outcome,
+            Either::Right(((), _)) => {
+                debug!("no answer in time to a membership request");
+                return Err(ErrorKind::Transient);
+            }
+        };
+        outcome.map_err(|error| {
+            let kind = error.kind();
+            debug!(%error, ?kind, "membership request failed");
+            kind
+        })
+    }
+
+    async fn request(&self, request: Request) -> Result<Response, C::Error> {
+        match request {
+            Request::ScheduleDelayedLeave {
+                delay_ms,
+                transaction_id,
+            } => self
                 .client
                 .schedule_delayed_state_event(
                     &self.room_id,
@@ -343,30 +383,17 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     &self.state_key,
                     delay_ms,
                     Value::Object(serde_json::Map::new()),
+                    &transaction_id,
                 )
                 .await
                 .map(|delay_id| Response::Scheduled { delay_id }),
             Request::UpdateDelayedLeave {
-                delay_id,
-                action,
-                timeout_ms,
-            } => {
-                let update = pin!(self.client.update_delayed_event(&delay_id, action));
-                let outcome = match timeout_ms {
-                    Some(timeout_ms) => {
-                        let timeout = pin!(self.runtime.sleep(timeout_ms));
-                        match select(update, timeout).await {
-                            Either::Left((outcome, _)) => outcome,
-                            Either::Right(((), _)) => {
-                                debug!(?action, "no answer in time about the delayed leave");
-                                return Err(ErrorKind::Transient);
-                            }
-                        }
-                    }
-                    None => update.await,
-                };
-                outcome.map(|()| Response::Done)
-            }
+                delay_id, action, ..
+            } => self
+                .client
+                .update_delayed_event(&delay_id, action)
+                .await
+                .map(|()| Response::Done),
             Request::SendMembership { content } => self
                 .client
                 .send_state_event(
@@ -376,23 +403,28 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     content,
                 )
                 .await
-                .map(|_| Response::Done),
-        };
-        outcome.map_err(|error| {
-            let kind = error.kind();
-            debug!(%error, ?kind, "membership request failed");
-            kind
-        })
+                .map(|event_id| Response::Sent { event_id }),
+        }
     }
 
-    async fn send_key(&self, message: keys::SendKey) -> bool {
+    /// Sends a key message. Returns the devices it did not reach, or `None`
+    /// if it reached nobody because the sending itself failed.
+    async fn send_key(&self, message: keys::SendKey) -> Option<Vec<Device>> {
         let outcome = self
             .client
             .send_encrypted_to_device(keys::EVENT_TYPE, &message.recipients, message.content)
             .await;
-        if let Err(error) = &outcome {
-            warn!(%error, "could not send our media key");
+        match outcome {
+            Ok(undelivered) => {
+                if !undelivered.is_empty() {
+                    warn!(?undelivered, "our media key did not reach every device");
+                }
+                Some(undelivered)
+            }
+            Err(error) => {
+                warn!(%error, "could not send our media key");
+                None
+            }
         }
-        outcome.is_ok()
     }
 }

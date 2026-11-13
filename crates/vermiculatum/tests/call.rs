@@ -140,7 +140,7 @@ impl MatrixClient for &World {
         );
         ready(self.request().map(|()| {
             *self.membership.borrow_mut() = Some((self.now.get(), content));
-            "$event".to_owned()
+            format!("$mine{}", self.now.get())
         }))
     }
 
@@ -177,7 +177,9 @@ impl MatrixClient for &World {
         state_key: &str,
         delay_ms: u64,
         content: Value,
+        transaction_id: &str,
     ) -> impl Future<Output = Result<String, Refused>> {
+        assert_ne!(transaction_id, "");
         assert_eq!(
             (room_id, event_type, state_key),
             (ROOM, "org.matrix.msc3401.call.member", STATE_KEY)
@@ -227,11 +229,12 @@ impl MatrixClient for &World {
         event_type: &str,
         recipients: &[Device],
         content: Value,
-    ) -> impl Future<Output = Result<(), Refused>> {
+    ) -> impl Future<Output = Result<Vec<Device>, Refused>> {
         assert_eq!(event_type, "io.element.call.encryption_keys");
         ready(self.request().map(|()| {
             let mut key_messages = self.key_messages.borrow_mut();
             key_messages.push((recipients.to_vec(), content));
+            Vec::new()
         }))
     }
 }

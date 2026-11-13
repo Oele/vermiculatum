@@ -1,15 +1,18 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::reqwest::{self, Method, StatusCode};
+use matrix_sdk::ruma::api::client::state::send_state_event;
 use matrix_sdk::ruma::api::error::{ErrorKind as RumaErrorKind, RetryAfter};
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, TransactionId, UserId};
+use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, UserId};
 use matrix_sdk::{Client, HttpError};
 use matrix_sdk_base::crypto::CollectStrategy;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::debug;
 use vermiculatum::livekit::{self, TokenRequest};
 use vermiculatum::{ClientError, DelayedEventAction, Device, ErrorKind, MatrixClient, Transport};
 
@@ -171,7 +174,9 @@ impl SdkClient {
         body: Option<&Value>,
     ) -> Result<Value, Error> {
         let mut url = self.client.homeserver();
-        url.set_path(path);
+        // The homeserver may live under a path of its own.
+        let base = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&format!("{base}{path}"));
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
@@ -193,12 +198,23 @@ impl SdkClient {
     where
         F: Fn(usize) -> (Method, String, Vec<(&'a str, String)>, Value),
     {
-        let mut generation = self.delayed_events_generation.load(Ordering::Relaxed);
+        let known = self.delayed_events_generation.load(Ordering::Relaxed);
+        let mut generation = known;
         loop {
             let (method, path, query, body) = attempt(generation);
             let outcome = self.request(method, &path, &query, Some(&body)).await;
             let unsupported = matches!(&outcome, Err(e) if e.kind() == ErrorKind::Unsupported);
-            if !unsupported || generation + 1 == DELAYED_EVENT_PREFIXES.len() {
+            if !unsupported {
+                // Only an answer that is about the request itself says the
+                // homeserver has this generation.
+                if generation != known {
+                    debug!(generation, "using older delayed event endpoints");
+                    self.delayed_events_generation
+                        .store(generation, Ordering::Relaxed);
+                }
+                return outcome;
+            }
+            if generation + 1 == DELAYED_EVENT_PREFIXES.len() {
                 return outcome;
             }
             generation += 1;
@@ -210,9 +226,6 @@ impl SdkClient {
             {
                 return outcome;
             }
-            debug!(generation, "falling back to older delayed event endpoints");
-            self.delayed_events_generation
-                .store(generation, Ordering::Relaxed);
         }
     }
 
@@ -307,12 +320,22 @@ impl MatrixClient for SdkClient {
         state_key: &str,
         content: Value,
     ) -> Result<String, Error> {
-        let room = self
+        let room_id = <&RoomId>::try_from(room_id)?;
+        if self.client.get_room(room_id).is_none() {
+            return Err(Error::UnknownRoom(room_id.to_string()));
+        }
+        let request = send_state_event::v3::Request::new_raw(
+            room_id.to_owned(),
+            StateEventType::from(event_type),
+            state_key.to_owned(),
+            Raw::new(&content)?.cast_unchecked(),
+        );
+        // When to try again is for the caller to decide: the client's own
+        // patience would keep it from everything else it has to do.
+        let response = self
             .client
-            .get_room(<&RoomId>::try_from(room_id)?)
-            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
-        let response = room
-            .send_state_event_raw(event_type, state_key, content)
+            .send(request)
+            .with_request_config(RequestConfig::new().disable_retry())
             .await?;
         Ok(response.event_id.to_string())
     }
@@ -383,10 +406,11 @@ impl MatrixClient for SdkClient {
         state_key: &str,
         delay_ms: u64,
         content: Value,
+        transaction_id: &str,
     ) -> Result<String, Error> {
         let room = encode(room_id);
         let event_type = encode(event_type);
-        let transaction = TransactionId::new();
+        let transaction = encode(transaction_id);
         let response = self
             .delayed_event_request(|generation| match DELAYED_EVENT_PREFIXES[generation] {
                 Some(prefix) => (
@@ -460,9 +484,10 @@ impl MatrixClient for SdkClient {
         event_type: &str,
         recipients: &[Device],
         content: Value,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Device>, Error> {
         let encryption = self.client.encryption();
         let mut devices = Vec::new();
+        let mut undelivered = Vec::new();
         for recipient in recipients {
             let user_id = <&UserId>::try_from(recipient.user_id.as_str())?;
             let device_id = <&DeviceId>::from(recipient.device_id.as_str());
@@ -474,14 +499,13 @@ impl MatrixClient for SdkClient {
                 }
                 device = encryption.get_device(user_id, device_id).await?;
             }
-            if let Some(device) = device {
-                devices.push(device);
-            } else {
-                warn!(%user_id, %device_id, "no such device to send our media key to");
+            match device {
+                Some(device) => devices.push(device),
+                None => undelivered.push(recipient.clone()),
             }
         }
         if devices.is_empty() {
-            return Ok(());
+            return Ok(undelivered);
         }
         let content = Raw::new(&content)?.cast_unchecked();
         let failures = encryption
@@ -492,10 +516,11 @@ impl MatrixClient for SdkClient {
                 self.share_strategy.clone(),
             )
             .await?;
-        for (user_id, device_id) in failures {
-            warn!(%user_id, %device_id, "could not encrypt our media key for a device");
-        }
-        Ok(())
+        undelivered.extend(failures.into_iter().map(|(user_id, device_id)| Device {
+            user_id: user_id.to_string(),
+            device_id: device_id.to_string(),
+        }));
+        Ok(undelivered)
     }
 }
 

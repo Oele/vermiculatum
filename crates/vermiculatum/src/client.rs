@@ -50,7 +50,8 @@ pub trait MatrixClient {
 
     /// Has the homeserver send a state event `delay_ms` from now unless told
     /// otherwise in the meantime (MSC4140), and returns the delay ID by which
-    /// to tell it.
+    /// to tell it. A request made again under the same transaction ID must
+    /// not schedule a second event.
     fn schedule_delayed_state_event(
         &self,
         room_id: &str,
@@ -58,6 +59,7 @@ pub trait MatrixClient {
         state_key: &str,
         delay_ms: u64,
         content: Value,
+        transaction_id: &str,
     ) -> impl Future<Output = Result<String, Self::Error>>;
 
     /// Acts on a delayed event that was scheduled before.
@@ -68,14 +70,15 @@ pub trait MatrixClient {
     ) -> impl Future<Output = Result<(), Self::Error>>;
 
     /// Sends a to-device message to the given devices, encrypted for each of
-    /// them with Olm. Devices the client cannot encrypt for are left out
-    /// without that being an error.
+    /// them with Olm. Returns the devices it could not be sent to, for want
+    /// of knowing them or of a way to encrypt for them; an error is for when
+    /// nothing could be sent at all.
     fn send_encrypted_to_device(
         &self,
         event_type: &str,
         recipients: &[Device],
         content: Value,
-    ) -> impl Future<Output = Result<(), Self::Error>>;
+    ) -> impl Future<Output = Result<Vec<Device>, Self::Error>>;
 }
 
 /// What to do with a delayed event.

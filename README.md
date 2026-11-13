@@ -32,8 +32,8 @@ What is there, in the room-state format of membership
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
   or from the standalone token service that came before.
 
-What is not: the sticky-event format of membership (`m.rtc.member`), and
-replacing keys on a schedule.
+What is not: sending membership in the sticky-event format (`m.rtc.member`),
+which can only be read so far, and replacing keys on a schedule.
 
 ## Use
 

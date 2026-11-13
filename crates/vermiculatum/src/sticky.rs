@@ -1,0 +1,367 @@
+//! Call membership in sticky events (MSC4354), the format of MSC4143 that
+//! is to replace the one in room state.
+//!
+//! A member announces itself with an ordinary room event of type
+//! [`EVENT_TYPE`] that the homeserver keeps delivering for as long as it is
+//! "sticky", at most an hour. Every such event has a sticky key, and of the
+//! events of one sender under one key only one counts: see [`StickyMap`].
+//! A member is in the call while the event that counts for its key is a
+//! join and still sticky.
+//!
+//! What is here reads the format. Nothing sends it yet.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::Transport;
+use crate::livekit;
+
+/// The type of the membership event, as deployed.
+pub const EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
+
+/// The type of the membership event once MSC4143 is part of the spec.
+pub const STABLE_EVENT_TYPE: &str = "m.rtc.member";
+
+/// The longest an event stays sticky, whatever it asks for.
+pub const MAX_STICKY_MS: u64 = 60 * 60 * 1000;
+
+/// A sticky event as it came from the homeserver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyEvent {
+    /// The ID of the event.
+    pub event_id: String,
+    /// The user who sent it.
+    pub sender: String,
+    /// When the sender's homeserver says it was sent, in milliseconds.
+    pub origin_server_ts: u64,
+    /// How long the event asks to be sticky: its `sticky.duration_ms`.
+    pub sticky_duration_ms: u64,
+    /// When it stops being sticky by our own clock: the time it came in
+    /// plus what the homeserver said then was left of its stickiness.
+    pub sticky_until: u64,
+    /// Its content, decrypted if it was encrypted.
+    pub content: Value,
+}
+
+impl StickyEvent {
+    /// The key under which the event goes into a [`StickyMap`], if it has
+    /// one.
+    pub fn sticky_key(&self) -> Option<&str> {
+        [
+            &self.content["sticky_key"],
+            &self.content["msc4354_sticky_key"],
+        ]
+        .into_iter()
+        .find_map(Value::as_str)
+    }
+
+    /// When the sender's homeserver means the event to stop being sticky,
+    /// which decides between events under the same key.
+    fn intended_expiry(&self) -> u64 {
+        self.origin_server_ts
+            .saturating_add(self.sticky_duration_ms.min(MAX_STICKY_MS))
+    }
+}
+
+/// The sticky events of one type in one room that count: for every sender
+/// and sticky key the one that its homeserver means to expire last.
+#[derive(Clone, Debug, Default)]
+pub struct StickyMap {
+    entries: HashMap<(String, String), StickyEvent>,
+}
+
+impl StickyMap {
+    /// Takes in an event. Returns whether it counts now, which it does not
+    /// when it has no sticky key or loses to the event already there.
+    pub fn insert(&mut self, event: StickyEvent) -> bool {
+        let Some(sticky_key) = event.sticky_key() else {
+            return false;
+        };
+        let key = (event.sender.clone(), sticky_key.to_owned());
+        let rank = |event: &StickyEvent| (event.intended_expiry(), event.event_id.clone());
+        if let Some(current) = self.entries.get(&key)
+            && rank(current) >= rank(&event)
+        {
+            return false;
+        }
+        self.entries.insert(key, event);
+        true
+    }
+
+    /// Forgets an event that was redacted, if it is the one that counts.
+    pub fn redact(&mut self, event_id: &str) {
+        self.entries.retain(|_, event| event.event_id != event_id);
+    }
+
+    /// Forgets the events that are no longer sticky at `now_ms`.
+    pub fn expire(&mut self, now_ms: u64) {
+        self.entries.retain(|_, event| event.sticky_until > now_ms);
+    }
+
+    /// The events that count and are still sticky at `now_ms`.
+    pub fn events(&self, now_ms: u64) -> impl Iterator<Item = &StickyEvent> {
+        self.entries
+            .values()
+            .filter(move |event| event.sticky_until > now_ms)
+    }
+
+    /// The moment the next event stops being sticky, if there are any.
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.entries.values().map(|event| event.sticky_until).min()
+    }
+}
+
+/// The `member` of a membership event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// The id of this membership, made up anew for every join.
+    pub id: String,
+    /// `join` or `leave`. Events from before this existed are joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<String>,
+    /// The user, which deployed clients repeat here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// The device, which is not part of the MSC but which deployed clients
+    /// send and need to address their keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// The `transports` of a membership event.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transports {
+    /// The transports the member publishes on.
+    #[serde(default)]
+    pub published: Vec<Transport>,
+    /// The transport types the member can subscribe to.
+    #[serde(default)]
+    pub can_subscribe: Vec<String>,
+}
+
+/// The `application` of a membership event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Application {
+    /// The application's identifier, `m.call` for calls.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// What the application adds of its own.
+    #[serde(flatten)]
+    pub properties: Map<String, Value>,
+}
+
+/// The content of the membership event of a joined member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberContent {
+    /// The slot the member is in, `{application}#{id}`.
+    pub slot_id: String,
+    /// Who the member is.
+    pub member: Member,
+    /// The application running in the slot.
+    pub application: Application,
+    /// How to reach the member's media.
+    #[serde(default)]
+    pub transports: Transports,
+}
+
+/// What a membership event says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Membership {
+    /// The member is in the slot.
+    Joined(Box<MemberContent>),
+    /// The member has left the slot, or the event is not one that puts a
+    /// member in it.
+    Left,
+}
+
+impl Membership {
+    /// Reads a membership event that counts in its [`StickyMap`].
+    ///
+    /// An event that does not add up is a member that is not there, as is
+    /// one that names another user than its sender.
+    pub fn from_event(event: &StickyEvent) -> Self {
+        let content = &event.content;
+        if content["member"]["membership"] == "leave" {
+            return Self::Left;
+        }
+        let Ok(joined) = MemberContent::deserialize(content) else {
+            return Self::Left;
+        };
+        let is_join = joined
+            .member
+            .membership
+            .as_deref()
+            .is_none_or(|m| m == "join");
+        let own_slot = joined
+            .slot_id
+            .strip_prefix(&joined.application.kind)
+            .is_some_and(|rest| rest.starts_with('#') && !rest[1..].contains('#'));
+        let own_user = joined
+            .member
+            .user_id
+            .as_ref()
+            .is_none_or(|user| *user == event.sender);
+        let own_key = event.sticky_key() == Some(joined.member.id.as_str());
+        if is_join && own_slot && own_user && own_key && !joined.application.kind.contains('#') {
+            Self::Joined(Box::new(joined))
+        } else {
+            Self::Left
+        }
+    }
+}
+
+impl MemberContent {
+    /// The identities the member may have on the SFUs of its transports.
+    pub fn livekit_identities(&self, sender: &str) -> Vec<String> {
+        let device_id = self.member.device_id.as_deref().unwrap_or_default();
+        livekit::identities(
+            &self.transports.published,
+            sender,
+            device_id,
+            &self.member.id,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn event(id: &str, sender: &str, ts: u64, duration: u64, content: Value) -> StickyEvent {
+        StickyEvent {
+            event_id: id.to_owned(),
+            sender: sender.to_owned(),
+            origin_server_ts: ts,
+            sticky_duration_ms: duration,
+            sticky_until: ts.saturating_add(duration),
+            content,
+        }
+    }
+
+    fn join(member_id: &str) -> Value {
+        json!({
+            "slot_id": "m.call#ROOM",
+            "member": { "id": member_id, "membership": "join", "device_id": "DEVICE" },
+            "application": { "type": "m.call" },
+            "transports": {
+                "published": [{ "type": "m.livekit", "url": "wss://sfu.example.com" }],
+                "can_subscribe": ["m.livekit"],
+            },
+            "sticky_key": member_id,
+        })
+    }
+
+    #[test]
+    fn the_event_meant_to_expire_last_counts() {
+        let mut map = StickyMap::default();
+        assert!(map.insert(event("$b", "@a:x", 100, 1000, json!({ "sticky_key": "k" }))));
+        // Sent later but meant to expire sooner: it loses.
+        assert!(!map.insert(event("$c", "@a:x", 200, 500, json!({ "sticky_key": "k" }))));
+        // A tie goes to the higher event ID.
+        assert!(!map.insert(event("$a", "@a:x", 100, 1000, json!({ "sticky_key": "k" }))));
+        assert!(map.insert(event("$z", "@a:x", 100, 1000, json!({ "sticky_key": "k" }))));
+        // Other senders and other keys are other entries, and an event
+        // without a key is none.
+        assert!(map.insert(event(
+            "$d",
+            "@b:x",
+            100,
+            10,
+            json!({ "msc4354_sticky_key": "k" })
+        )));
+        assert!(map.insert(event(
+            "$e",
+            "@a:x",
+            100,
+            10,
+            json!({ "sticky_key": "other" })
+        )));
+        assert!(!map.insert(event("$f", "@a:x", 100, 10, json!({}))));
+        // No more than an hour counts towards the expiry.
+        assert!(map.insert(event(
+            "$y",
+            "@a:x",
+            100,
+            MAX_STICKY_MS,
+            json!({ "sticky_key": "other" })
+        )));
+        assert!(!map.insert(event(
+            "$x",
+            "@a:x",
+            100,
+            u64::MAX,
+            json!({ "sticky_key": "other" })
+        )));
+
+        assert_eq!(map.events(105).count(), 3);
+        assert_eq!(map.next_expiry(), Some(110));
+        map.expire(110);
+        let left: Vec<_> = map
+            .events(110)
+            .map(|event| event.event_id.as_str())
+            .collect();
+        assert!(left.contains(&"$z") && !left.contains(&"$d"));
+        map.redact("$z");
+        assert!(map.events(110).all(|event| event.event_id != "$z"));
+    }
+
+    #[test]
+    fn reads_joins_and_leaves() {
+        let joined = event("$1", "@alice:example.com", 1, 10, join("abc"));
+        let Membership::Joined(content) = Membership::from_event(&joined) else {
+            panic!("expected a join");
+        };
+        assert_eq!(content.member.id, "abc");
+        assert_eq!(
+            content.livekit_identities("@alice:example.com"),
+            [livekit::participant_identity("@alice:example.com", "abc")]
+        );
+
+        let leave = json!({
+            "slot_id": "m.call#ROOM",
+            "member": { "id": "abc", "membership": "leave" },
+            "sticky_key": "abc",
+        });
+        let left = event("$2", "@alice:example.com", 2, 10, leave);
+        assert_eq!(Membership::from_event(&left), Membership::Left);
+        // The way of leaving from before `membership`: nothing but the keys.
+        let emptied = event(
+            "$3",
+            "@alice:example.com",
+            2,
+            10,
+            json!({ "sticky_key": "abc" }),
+        );
+        assert_eq!(Membership::from_event(&emptied), Membership::Left);
+    }
+
+    #[test]
+    fn a_join_that_does_not_add_up_is_no_join() {
+        let with = |pointer: &str, value: Value| {
+            let mut content = join("abc");
+            *content.pointer_mut(pointer).unwrap() = value;
+            event("$1", "@alice:example.com", 1, 10, content)
+        };
+        for broken in [
+            with("/slot_id", json!("m.other#ROOM")),
+            with("/slot_id", json!("m.call#a#b")),
+            with("/sticky_key", json!("another")),
+            with("/member/membership", json!("knock")),
+            with(
+                "/member",
+                json!({ "id": "abc", "user_id": "@mallory:example.com" }),
+            ),
+            with("/application", json!({})),
+        ] {
+            assert_eq!(
+                Membership::from_event(&broken),
+                Membership::Left,
+                "{broken:?}"
+            );
+        }
+    }
+}
