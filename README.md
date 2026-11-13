@@ -43,12 +43,16 @@ What is there:
 
 What is not:
 
-- encrypting sticky memberships. matrix-rust-sdk has no way yet to encrypt
-  an event for a room and leave the sending to its caller, so the bridge
-  sends them in the clear, also to an encrypted room. That gives away no
-  more than a membership in room state does, and Element Call takes them;
-- reading sticky memberships that others sent encrypted: untested, for want
-  of a client that sends them.
+- encrypting sticky memberships. matrix-rust-sdk 0.19.1 has no way to
+  encrypt an event for a room and leave the sending to its caller, so the
+  bridge sends them in the clear, also to an encrypted room. That gives away
+  no more than a membership in room state does, and Element Call takes
+  them. The SDK has had sticky sending since (unreleased at the time of
+  writing), which is what the bridge is to use once it is out.
+
+Sticky memberships that others sent encrypted are read, as far as the device
+has the key: one that was not in the room yet when a membership was sent
+cannot read it, and sees that member only once it renews.
 
 ## Use
 

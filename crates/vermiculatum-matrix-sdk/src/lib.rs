@@ -20,9 +20,11 @@ use matrix_sdk::deserialized_responses::{
 };
 use matrix_sdk::event_handler::{EventHandlerDropGuard, HandlerKind, SyncEvent};
 use matrix_sdk::executor::{JoinHandle, spawn};
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
 use matrix_sdk::ruma::events::{False, StateEventType};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, UserId};
 use serde::Deserialize;
 use serde_json::Value;
@@ -332,16 +334,24 @@ impl SyncStickyEvent {
         if self.kind != sticky::EVENT_TYPE && self.kind != sticky::STABLE_EVENT_TYPE {
             return None;
         }
-        let duration_ms = self.sticky?.duration_ms;
+        let remaining_ms = self.unsigned.sticky_duration_remaining_ms;
+        let started = self.origin_server_ts.min(now_ms);
         // What the homeserver says is left of it counts. Where it does not
         // say, go by the event itself, which cannot have started later
         // than now.
-        let sticky_until = match self.unsigned.sticky_duration_remaining_ms {
-            Some(remaining_ms) => now_ms.saturating_add(remaining_ms),
-            None => self
-                .origin_server_ts
-                .min(now_ms)
-                .saturating_add(duration_ms.min(sticky::MAX_STICKY_MS)),
+        let sticky_until = match (remaining_ms, &self.sticky) {
+            (Some(remaining_ms), _) => now_ms.saturating_add(remaining_ms),
+            (None, Some(sticky)) => {
+                started.saturating_add(sticky.duration_ms.min(sticky::MAX_STICKY_MS))
+            }
+            (None, None) => return None,
+        };
+        // An event that matrix-rust-sdk decrypted comes without what was
+        // around it, which is where its duration is. What is left of it
+        // tells nearly as much.
+        let duration_ms = match self.sticky {
+            Some(sticky) => sticky.duration_ms,
+            None => (sticky_until - started).min(sticky::MAX_STICKY_MS),
         };
         (sticky_until > now_ms).then_some(StickyEvent {
             event_id: self.event_id,
@@ -352,6 +362,33 @@ impl SyncStickyEvent {
             content: self.content,
         })
     }
+}
+
+/// Reads a sticky event as the homeserver gave it, decrypting it if it is
+/// encrypted. `None` if it cannot be read, which is what an encrypted event
+/// is to a device that was not in the room yet when it was sent.
+async fn read_sticky(room: &Room, mut event: Value) -> Option<SyncStickyEvent> {
+    if event["type"] == "m.room.encrypted" {
+        let encrypted = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string(event.to_string());
+        let decrypted = match room.decrypt_event(&encrypted.ok()?, None).await {
+            Ok(decrypted) => decrypted,
+            Err(error) => {
+                debug!(%error, event_id = %event["event_id"], "a sticky event we cannot decrypt");
+                return None;
+            }
+        };
+        let decrypted: Value = decrypted.raw().deserialize_as_unchecked().ok()?;
+        if decrypted["type"] == "m.room.encrypted" {
+            // Nobody sent this device the key: it was not in the room yet.
+            debug!(event_id = %event["event_id"], "a sticky event we have no key for");
+            return None;
+        }
+        // What was encrypted is the type and the content. The rest, with
+        // how long the event is sticky, is around it.
+        event["type"] = decrypted["type"].clone();
+        event["content"] = decrypted["content"].clone();
+    }
+    serde_json::from_value(event).ok()
 }
 
 /// Whether a user is known not to be in a room anymore. Not knowing a
@@ -446,7 +483,7 @@ pub struct Trust {
 /// The client has to be syncing for the call to see who else is there and
 /// to receive their keys. Without a `config`, [`default_config`] is used.
 pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Call, Error> {
-    join_with(room, slot, config, Trust::default()).await
+    Box::pin(join_with(room, slot, config, Trust::default())).await
 }
 
 /// Like [`join`], with a say in which devices to exchange media keys with.
@@ -489,8 +526,12 @@ pub async fn join_with(
     // homeserver without them has none to give.
     match sdk_client.sticky_events(room.room_id().as_str()).await {
         Ok(events) => {
-            let events = events.into_iter().map(serde_json::from_value);
-            feed_sticky(room, &handle, events.filter_map(Result::ok).collect()).await;
+            debug!(count = events.len(), "sticky events from before our sync");
+            let mut readable = Vec::new();
+            for event in events {
+                readable.extend(read_sticky(room, event).await);
+            }
+            feed_sticky(room, &handle, readable).await;
         }
         Err(error) => debug!(%error, "could not ask for the sticky events of the room"),
     }

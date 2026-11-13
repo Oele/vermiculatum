@@ -8,7 +8,8 @@
 //! events instead of room state. `TRUST` set to `cross-signed` or `verified`
 //! says whose media keys it takes, and with `CROSS_SIGN` set it signs its
 //! own device first. `SLOT` set to `open` or `closed` has it open or close
-//! the slot of the call before it joins, which takes the right to.
+//! the slot of the call before it joins, which takes the right to. With
+//! `JOIN_AFTER` it waits that many seconds in the room before joining.
 
 #![recursion_limit = "256"]
 
@@ -26,6 +27,8 @@ use vermiculatum::call::Event;
 use vermiculatum::notification::Kind;
 use vermiculatum_matrix_sdk::{KeyTrust, Trust};
 
+// One thing after another, each behind a switch of its own.
+#[allow(clippy::too_many_lines)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
@@ -68,6 +71,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         async move { client.sync(settings).await }
     });
 
+    // For joining a call that started while we were already in the room.
+    if let Ok(wait) = env::var("JOIN_AFTER") {
+        tokio::time::sleep(Duration::from_secs(wait.parse()?)).await;
+    }
     let mut config = vermiculatum_matrix_sdk::default_config(&room).await?;
     if env::var_os("RING").is_some() {
         config.notify = Some(Kind::Ring);
