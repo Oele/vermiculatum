@@ -70,6 +70,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if encrypted {
         config.keys.get_or_insert_default();
     }
+    // For watching keys being replaced without waiting an hour for it.
+    if let (Some(keys), Ok(seconds)) = (&mut config.keys, env::var("ROTATE_SECONDS")) {
+        keys.rotation_interval_ms = Some(seconds.parse::<u64>()? * 1000);
+    }
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
     }

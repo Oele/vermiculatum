@@ -54,6 +54,9 @@ pub struct Config {
     pub rotation_grace_ms: u64,
     /// How long to wait after failing to send a key before trying again.
     pub retry_ms: u64,
+    /// How old our key gets before it is replaced even though nobody came
+    /// or went, while there is anyone to share it with. `None` for never.
+    pub rotation_interval_ms: Option<u64>,
 }
 
 impl Default for Config {
@@ -62,6 +65,7 @@ impl Default for Config {
             use_key_delay_ms: 1_000,
             rotation_grace_ms: 10_000,
             retry_ms: 3_000,
+            rotation_interval_ms: Some(60 * 60 * 1000),
         }
     }
 }
@@ -348,25 +352,35 @@ impl KeyManager {
             .collect();
         let is_fresh = now_ms.saturating_sub(outbound.created_at) < self.config.rotation_grace_ms;
 
+        // A key grows old only while others have it.
+        let old_at = self
+            .config
+            .rotation_interval_ms
+            .filter(|_| !everyone.is_empty())
+            .map(|interval| outbound.created_at.saturating_add(interval));
+        let is_old = old_at.is_some_and(|at| now_ms >= at);
+
         let rotate_next = std::mem::take(&mut self.rotate_next);
-        let recipients = if someone_left || rotate_next || !(newcomers.is_empty() || is_fresh) {
-            self.rotate(now_ms);
-            if everyone.is_empty() {
-                // Nobody to wait for.
-                self.use_at = Some(now_ms);
-                return self.poll(now_ms);
-            }
-            everyone
-        } else if newcomers.is_empty() {
-            if !outbound.in_use && self.use_at.is_none() {
-                // A key that was never sent to anyone who is still here.
-                self.use_at = Some(now_ms);
-                return self.poll(now_ms);
-            }
-            return Poll::Wait(self.use_at);
-        } else {
-            newcomers
-        };
+        let recipients =
+            if someone_left || rotate_next || is_old || !(newcomers.is_empty() || is_fresh) {
+                self.rotate(now_ms);
+                if everyone.is_empty() {
+                    // Nobody to wait for.
+                    self.use_at = Some(now_ms);
+                    return self.poll(now_ms);
+                }
+                everyone
+            } else if newcomers.is_empty() {
+                if !outbound.in_use && self.use_at.is_none() {
+                    // A key that was never sent to anyone who is still here.
+                    self.use_at = Some(now_ms);
+                    return self.poll(now_ms);
+                }
+                let until = [self.use_at, old_at].into_iter().flatten().min();
+                return Poll::Wait(until);
+            } else {
+                newcomers
+            };
 
         let outbound = self.outbound.as_ref().expect("there is a key");
         let media_key = json!({ "index": outbound.index, "key": STANDARD.encode(&outbound.key) });
@@ -509,8 +523,15 @@ mod tests {
     }
 
     fn manager() -> KeyManager {
+        manager_with(Config {
+            rotation_interval_ms: None,
+            ..Config::default()
+        })
+    }
+
+    fn manager_with(config: Config) -> KeyManager {
         let mut manager = KeyManager::new(
-            Config::default(),
+            config,
             "!room:x",
             crate::Slot::room_call(),
             device("@me:x", "ME"),
@@ -750,5 +771,36 @@ mod tests {
 
         manager.receive("@a:x", None, &good);
         assert!(matches!(manager.poll(0), Poll::Key(_)));
+    }
+
+    #[test]
+    fn replaces_a_key_that_has_grown_old() {
+        let hour = 60 * 60 * 1000;
+        let mut manager = manager_with(Config::default());
+        let first = own_key(&mut manager, 0);
+        // Alone, a key does not age.
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+        assert_eq!(manager.poll(2 * hour), Poll::Wait(None));
+
+        // The other came after the grace of the first key: a second one.
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        assert_eq!(
+            send(&mut manager, 2 * hour).content["media_key"]["index"],
+            1
+        );
+        manager.sent(2 * hour, Some(&[]));
+        let second = own_key(&mut manager, 2 * hour + 1_000);
+        assert_eq!(manager.poll(2 * hour + 1_000), Poll::Wait(Some(3 * hour)));
+
+        // An hour on it is replaced, though nobody came or went.
+        let message = send(&mut manager, 3 * hour);
+        assert_eq!(message.recipients, [device("@a:x", "A")]);
+        assert_eq!(message.content["media_key"]["index"], 2);
+        manager.sent(3 * hour, Some(&[]));
+        assert_eq!(manager.poll(3 * hour), Poll::Wait(Some(3 * hour + 1_000)));
+        let third = own_key(&mut manager, 3 * hour + 1_000);
+        assert_eq!((first.index, second.index, third.index), (0, 1, 2));
+        assert_ne!(second.key, third.key);
+        assert_eq!(manager.poll(3 * hour + 1_000), Poll::Wait(Some(4 * hour)));
     }
 }
