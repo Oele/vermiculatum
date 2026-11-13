@@ -5,6 +5,9 @@
 //!
 //! Takes `HOMESERVER`, `USERNAME`, `PASSWORD` and `ROOM_ID` from the
 //! environment, and optionally `SECONDS`, how long to stay in the call. With
+//! `CAMERA` set to a video device (`/dev/video0`) it publishes that instead
+//! of the test picture, and with `MICROPHONE` set to a PulseAudio source or an
+//! ALSA device (`hw:1`) it publishes that too; both are read through `ffmpeg`. With
 //! `STICKY` set its membership goes out as sticky events, and with `KEYS`
 //! set it encrypts its media in a room that is not encrypted too.
 
@@ -13,6 +16,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::error::Error;
+use std::process::Stdio;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -20,7 +24,11 @@ use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProvid
 use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::id::ParticipantIdentity;
 use livekit::options::{TrackPublishOptions, VideoCodec};
-use livekit::track::{LocalTrack, LocalVideoTrack, RemoteTrack, TrackSource};
+use livekit::track::{LocalAudioTrack, LocalTrack, LocalVideoTrack, RemoteTrack, TrackSource};
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
@@ -29,11 +37,16 @@ use livekit::{Room, RoomEvent, RoomOptions};
 use matrix_sdk::Client;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use vermiculatum::Slot;
 use vermiculatum::call::Event;
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 360;
+const CAMERA_WIDTH: u32 = 640;
+const CAMERA_HEIGHT: u32 = 480;
+const SAMPLE_RATE: u32 = 48_000;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -98,15 +111,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (room, mut room_events) = connect(&sfu, options).await?;
     println!("connected as {}", room.local_participant().identity());
 
-    let source = NativeVideoSource::new(
-        VideoResolution {
-            width: WIDTH,
-            height: HEIGHT,
-        },
-        false,
-    );
+    let camera = env::var("CAMERA").ok();
+    let (width, height) = if camera.is_some() {
+        (CAMERA_WIDTH, CAMERA_HEIGHT)
+    } else {
+        (WIDTH, HEIGHT)
+    };
+    let source = NativeVideoSource::new(VideoResolution { width, height }, false);
     let track =
-        LocalVideoTrack::create_video_track("test picture", RtcVideoSource::Native(source.clone()));
+        LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source.clone()));
     let publish_options = TrackPublishOptions {
         source: TrackSource::Camera,
         video_codec: VideoCodec::VP8,
@@ -115,7 +128,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
     room.local_participant()
         .publish_track(LocalTrack::Video(track), publish_options)
         .await?;
-    let picture = tokio::spawn(test_picture(source));
+    let picture = match camera {
+        Some(device) => tokio::spawn(camera_picture(source, device)),
+        None => tokio::spawn(test_picture(source)),
+    };
+    let sound = match env::var("MICROPHONE") {
+        Ok(device) => {
+            let options = AudioSourceOptions::default();
+            let source = NativeAudioSource::new(options, SAMPLE_RATE, 1, 1000);
+            let track = LocalAudioTrack::create_audio_track(
+                "microphone",
+                RtcAudioSource::Native(source.clone()),
+            );
+            let publish_options = TrackPublishOptions {
+                source: TrackSource::Microphone,
+                ..TrackPublishOptions::default()
+            };
+            room.local_participant()
+                .publish_track(LocalTrack::Audio(track), publish_options)
+                .await?;
+            Some(tokio::spawn(microphone_sound(source, device)))
+        }
+        Err(_) => None,
+    };
 
     let stay = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(stay);
@@ -202,8 +237,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         NativeVideoStream::new(track.rtc_track()),
                     ));
                 }
-                Some(RoomEvent::TrackSubscribed { participant, .. }) => {
+                Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), participant, .. }) => {
                     println!("audio track from {}", participant.identity());
+                    tokio::spawn(hear_sound(
+                        participant.identity().to_string(),
+                        NativeAudioStream::new(track.rtc_track(), SAMPLE_RATE as i32, 1),
+                    ));
                 }
                 Some(RoomEvent::E2eeStateChanged { participant, state }) => {
                     println!("encryption of {}: {state:?}", participant.identity());
@@ -220,6 +259,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     picture.abort();
+    if let Some(sound) = sound {
+        sound.abort();
+    }
     for (room, watching) in elsewhere {
         watching.abort();
         room.close().await?;
@@ -289,6 +331,109 @@ async fn watch(mut events: RoomEvents) {
     }
 }
 
+/// Feeds the source what a camera sees, read as raw frames from `ffmpeg`.
+async fn camera_picture(source: NativeVideoSource, device: String) {
+    let size = format!("{CAMERA_WIDTH}x{CAMERA_HEIGHT}");
+    let ffmpeg = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "v4l2", "-framerate", "15"])
+        .args(["-video_size", &size, "-i", &device])
+        .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut ffmpeg) = ffmpeg else {
+        println!("could not start ffmpeg for the camera");
+        return;
+    };
+    let mut frames = ffmpeg.stdout.take().expect("the output is piped");
+    let (width, height) = (CAMERA_WIDTH as usize, CAMERA_HEIGHT as usize);
+    let mut raw = vec![0; width * height * 3 / 2];
+    let mut count = 0u32;
+    while frames.read_exact(&mut raw).await.is_ok() {
+        let mut buffer = I420Buffer::new(CAMERA_WIDTH, CAMERA_HEIGHT);
+        let (luma_stride, blue_stride, red_stride) = buffer.strides();
+        let (luma, blue, red) = buffer.data_mut();
+        let (raw_luma, raw_chroma) = raw.split_at(width * height);
+        let (raw_blue, raw_red) = raw_chroma.split_at(width * height / 4);
+        copy_plane(raw_luma, width, luma, luma_stride as usize);
+        copy_plane(raw_blue, width / 2, blue, blue_stride as usize);
+        copy_plane(raw_red, width / 2, red, red_stride as usize);
+        let frame = VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 0,
+            frame_metadata: None,
+            buffer,
+        };
+        source.capture_frame(&frame);
+        count += 1;
+        if count % 75 == 0 {
+            println!("{count} frames from the camera so far");
+        }
+    }
+    println!("the camera stopped");
+}
+
+/// Copies a plane of a picture into one whose rows may be longer.
+fn copy_plane(from: &[u8], width: usize, to: &mut [u8], stride: usize) {
+    for (from, to) in from.chunks(width).zip(to.chunks_mut(stride)) {
+        to[..width].copy_from_slice(from);
+    }
+}
+
+/// Feeds the source what a microphone hears, read as raw samples from
+/// `ffmpeg`, ten milliseconds at a time.
+async fn microphone_sound(source: NativeAudioSource, device: String) {
+    // A sound server usually has the device, and is then the one to ask.
+    let format = if device.contains("hw:") {
+        "alsa"
+    } else {
+        "pulse"
+    };
+    let rate = SAMPLE_RATE.to_string();
+    let ffmpeg = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", format, "-i", &device])
+        .args(["-ar", &rate, "-ac", "1", "-f", "s16le", "-"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut ffmpeg) = ffmpeg else {
+        println!("could not start ffmpeg for the microphone");
+        return;
+    };
+    let mut samples = ffmpeg.stdout.take().expect("the output is piped");
+    let per_frame = SAMPLE_RATE / 100;
+    let mut raw = vec![0; per_frame as usize * 2];
+    let (mut count, mut loudest) = (0u32, 0u16);
+    while samples.read_exact(&mut raw).await.is_ok() {
+        let data: Vec<i16> = raw
+            .chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+            .collect();
+        loudest = data
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .fold(loudest, u16::max);
+        let frame = AudioFrame {
+            data: data.into(),
+            sample_rate: SAMPLE_RATE,
+            num_channels: 1,
+            samples_per_channel: per_frame,
+        };
+        if source.capture_frame(&frame).await.is_err() {
+            break;
+        }
+        count += 1;
+        if count % 500 == 0 {
+            println!(
+                "{} seconds from the microphone so far, loudest sample {loudest}",
+                count / 100
+            );
+            loudest = 0;
+        }
+    }
+    println!("the microphone stopped");
+}
+
 /// Feeds the source a picture whose colours shift, fifteen times a second.
 async fn test_picture(source: NativeVideoSource) {
     let mut interval = tokio::time::interval(Duration::from_millis(66));
@@ -317,6 +462,29 @@ async fn test_picture(source: NativeVideoSource) {
             buffer,
         };
         source.capture_frame(&frame);
+    }
+}
+
+/// Reports every few seconds how loud an audio track has been, which is
+/// silence unless it could be decrypted.
+async fn hear_sound(identity: String, mut stream: NativeAudioStream) {
+    let mut loudest = 0u16;
+    let mut report = tokio::time::interval(Duration::from_secs(5));
+    report.tick().await;
+    loop {
+        tokio::select! {
+            frame = stream.next() => match frame {
+                Some(frame) => {
+                    let peak = frame.data.iter().map(|s| s.unsigned_abs()).max();
+                    loudest = loudest.max(peak.unwrap_or(0));
+                }
+                None => break,
+            },
+            _ = report.tick() => {
+                println!("loudest sample from {identity} these five seconds: {loudest}");
+                loudest = 0;
+            }
+        }
     }
 }
 

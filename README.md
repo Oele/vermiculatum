@@ -35,6 +35,7 @@ What is there:
   in a closed slot and a call that sends its own that way leaves it, and a
   slot can be opened and closed. A room without a slot event is treated as
   deployed clients treat it: memberships count;
+- replacing a media key that has grown old, an hour by default;
 - telling the room that a call has started, so that other clients ring or
   notify (MSC4075);
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
@@ -47,8 +48,7 @@ What is not:
   sends them in the clear, also to an encrypted room. That gives away no
   more than a membership in room state does, and Element Call takes them;
 - reading sticky memberships that others sent encrypted: untested, for want
-  of a client that sends them;
-- replacing keys on a schedule.
+  of a client that sends them.
 
 ## Use
 
@@ -68,7 +68,8 @@ while let Some(event) = call.events().next().await {
 `crates/vermiculatum-matrix-sdk/examples/call.rs` is a whole program around
 this. `examples/livekit-call` adds the media with LiveKit's Rust SDK: it gets
 into the SFU with `call.own_sfu()`, feeds the keys to LiveKit's key provider,
-publishes a test picture and counts the frames it receives. It is a crate
+publishes a test picture, or a camera and a microphone read through
+`ffmpeg`, and counts the frames it receives. It is a crate
 apart, outside the workspace, because that SDK brings all of WebRTC along.
 `examples/web-call` is the Matrix side once more, built for wasm and run in a
 browser.
