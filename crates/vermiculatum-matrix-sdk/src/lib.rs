@@ -75,6 +75,12 @@ impl Call {
         &mut self.events
     }
 
+    /// The id our own membership goes by: the device's in room state, one
+    /// made up for this call in sticky events.
+    pub fn member_id(&self) -> &str {
+        self.handle.member_id()
+    }
+
     /// How to get into the SFU our own media goes to.
     pub async fn own_sfu(&self) -> Result<SfuAccess, Error> {
         let transport = livekit::select(&self.transports).ok_or(Error::NoSfu)?;

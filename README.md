@@ -14,26 +14,39 @@ such as LiveKit's.
 
 ## Status
 
-Early. A call with end-to-end encrypted video in both directions works
-against Element Call, on a homeserver with its own LiveKit SFU.
+Early, but it makes real calls. End-to-end encrypted video in both
+directions works with Element Call (in Element Web), Element X on Android
+and FluffyChat on Android, on homeservers with a LiveKit SFU of their own,
+and between members of two federated homeservers that each publish on their
+own SFU.
 
-What is there, in the room-state format of membership
-(`org.matrix.msc3401.call.member`):
+What is there:
 
-- joining and leaving a call, and reading who is in it;
-- keeping the membership alive: renewing it before it expires, and a delayed
+- joining and leaving a call, and reading who is in it, in both formats of
+  membership: the state event per device that deployed clients send
+  (`org.matrix.msc3401.call.member`), and sticky events (MSC4354,
+  `org.matrix.msc4143.rtc.member`). One format is sent, both are read;
+- keeping the membership alive: renewing it before it lapses, and a delayed
   leave event (MSC4140) by which the homeserver ends the membership of a
   device that vanished;
 - per-member media keys, sent to the other members' devices in Olm-encrypted
-  to-device messages, and replaced as members come and go.
-
+  to-device messages, and replaced as members come and go;
 - telling the room that a call has started, so that other clients ring or
   notify (MSC4075);
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
   or from the standalone token service that came before.
 
-What is not: sending membership in the sticky-event format (`m.rtc.member`),
-which can only be read so far, and replacing keys on a schedule.
+What is not:
+
+- encrypting sticky memberships. matrix-rust-sdk has no way yet to encrypt
+  an event for a room and leave the sending to its caller, so the bridge
+  sends them in the clear, also to an encrypted room. That gives away no
+  more than a membership in room state does, and Element Call takes them;
+- reading sticky memberships that others sent encrypted: untested, for want
+  of a client that sends them;
+- opening and closing slots (`m.rtc.slot`): a sticky membership counts
+  whatever the slot says;
+- replacing keys on a schedule.
 
 ## Use
 
@@ -62,6 +75,15 @@ A media layer has two things to mind. A key that is our own (`key.own`) is
 the one to encrypt with from then on: LiveKit's SDKs keep sending with the
 key index they were at until told otherwise. And every key comes with all
 the identities its device may have on an SFU, of which the SFU shows one.
+
+The sticky format is asked for with `config.membership = Format::Sticky`,
+and needs a homeserver with sticky events. The membership then goes by a
+random id, `call.member_id()`, instead of the device's.
+
+Clients differ in when they encrypt media. Element Call does in encrypted
+rooms only, which is what `default_config` goes by. FluffyChat always does,
+so its media in an unencrypted room can only be seen with
+`config.keys = Some(..)` there too.
 
 The core is in layers, each usable by itself: the event formats
 (`room_state`, `livekit`), state machines without I/O that say what to send
