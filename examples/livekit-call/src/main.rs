@@ -366,7 +366,7 @@ async fn camera_picture(source: NativeVideoSource, device: String) {
         };
         source.capture_frame(&frame);
         count += 1;
-        if count % 75 == 0 {
+        if count.is_multiple_of(75) {
             println!("{count} frames from the camera so far");
         }
     }
@@ -406,8 +406,10 @@ async fn microphone_sound(source: NativeAudioSource, device: String) {
     let (mut count, mut loudest) = (0u32, 0u16);
     while samples.read_exact(&mut raw).await.is_ok() {
         let data: Vec<i16> = raw
-            .chunks_exact(2)
-            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| i16::from_le_bytes(*sample))
             .collect();
         loudest = data
             .iter()
@@ -423,7 +425,7 @@ async fn microphone_sound(source: NativeAudioSource, device: String) {
             break;
         }
         count += 1;
-        if count % 500 == 0 {
+        if count.is_multiple_of(500) {
             println!(
                 "{} seconds from the microphone so far, loudest sample {loudest}",
                 count / 100
