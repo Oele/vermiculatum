@@ -55,11 +55,6 @@ pub enum Error {
     /// There is no SFU to publish on that we can get a token for.
     #[error("no SFU to publish on")]
     NoSfu,
-    /// The room is encrypted and the membership is to go out as sticky
-    /// events. matrix-rust-sdk has no way yet to encrypt an event for a
-    /// room and leave the sending to us, which a sticky event needs.
-    #[error("cannot send sticky events to an encrypted room yet")]
-    EncryptedSticky,
     /// The client is not logged in.
     #[error("the client is not logged in")]
     NotLoggedIn,
@@ -84,7 +79,6 @@ impl ClientError for Error {
                 Some(api_error) => api_error_kind(api_error),
                 None => ErrorKind::Transient,
             },
-            Self::EncryptedSticky => ErrorKind::Unsupported,
             _ => ErrorKind::Permanent,
         }
     }
@@ -288,19 +282,6 @@ impl SdkClient {
         }
     }
 
-    /// The room an event is to go to as it is, which is not possible when
-    /// the room is encrypted.
-    async fn plain_room(&self, room_id: &str) -> Result<(), Error> {
-        let room = self
-            .client
-            .get_room(<&RoomId>::try_from(room_id)?)
-            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
-        if room.latest_encryption_state().await?.is_encrypted() {
-            return Err(Error::EncryptedSticky);
-        }
-        Ok(())
-    }
-
     /// The sticky membership events the homeserver has for a room right
     /// now, as it gives them to a client that starts syncing: those from
     /// before what the client's own sync shows of the room.
@@ -427,6 +408,10 @@ impl MatrixClient for SdkClient {
         Ok(response.response.event_id.to_string())
     }
 
+    // Sticky events go out in the clear, also to an encrypted room, which
+    // gives away no more than a membership in room state does. Encrypting
+    // them takes a way to have matrix-rust-sdk encrypt an event for a room
+    // and leave the sending to us, which it does not have yet.
     async fn send_sticky_event(
         &self,
         room_id: &str,
@@ -434,7 +419,6 @@ impl MatrixClient for SdkClient {
         sticky_duration_ms: u64,
         content: Value,
     ) -> Result<String, Error> {
-        self.plain_room(room_id).await?;
         let parameter = self.sticky_parameter().await?;
         let path = format!(
             "/_matrix/client/v3/rooms/{}/send/{}/{}",
@@ -466,7 +450,6 @@ impl MatrixClient for SdkClient {
         content: Value,
         transaction_id: &str,
     ) -> Result<String, Error> {
-        self.plain_room(room_id).await?;
         let parameter = self.sticky_parameter().await?;
         let room = encode(room_id);
         let event_type = encode(event_type);
