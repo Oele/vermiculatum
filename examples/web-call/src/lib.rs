@@ -86,7 +86,7 @@ async fn call(
             Event::Members(members) => {
                 let devices: Vec<_> = members
                     .iter()
-                    .map(|member| format!("{} {}", member.user_id, member.device_id()))
+                    .map(|m| format!("{} {}", m.user_id, m.device_id))
                     .collect();
                 say(&format!("in the call: {devices:?}"));
             }

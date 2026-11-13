@@ -3,7 +3,8 @@
 //! gets from the others.
 //!
 //! Takes `HOMESERVER`, `USERNAME`, `PASSWORD` and `ROOM_ID` from the
-//! environment, and optionally `SECONDS`, how long to stay in the call.
+//! environment, and optionally `SECONDS`, how long to stay in the call. With
+//! `STICKY` set its membership goes out as sticky events.
 
 #![recursion_limit = "256"]
 
@@ -59,7 +60,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     // The Matrix side: announce ourselves and start exchanging keys.
-    let mut call = vermiculatum_matrix_sdk::join(&matrix_room, Slot::room_call(), None).await?;
+    let mut config = vermiculatum_matrix_sdk::default_config(&matrix_room).await?;
+    if env::var_os("STICKY").is_some() {
+        config.membership = vermiculatum::Format::Sticky;
+    }
+    let join = vermiculatum_matrix_sdk::join(&matrix_room, Slot::room_call(), Some(config));
+    let mut call = Box::pin(join).await?;
 
     // The media side. The keys vermiculatum hands us go into LiveKit's key
     // provider, set up the way MSC4195 says.
@@ -133,7 +139,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Some(Event::Members(members)) => {
                     let devices: Vec<_> = members
                         .iter()
-                        .map(|member| format!("{} {}", member.user_id, member.device_id()))
+                        .map(|m| format!("{} {} {:?}", m.user_id, m.device_id, m.format))
                         .collect();
                     println!("in the call: {devices:?}");
                 }

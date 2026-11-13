@@ -279,13 +279,19 @@ async fn has_left(room: &Room, user_id: &str) -> bool {
     }
 }
 
-/// Hands a call a sticky membership event that sync brought.
-async fn feed_sticky(room: &Room, handle: &Handle, event: SyncStickyEvent) {
-    let Some(event) = event.into_sticky(SdkRuntime.now_ms()) else {
-        return;
-    };
-    if !has_left(room, &event.sender).await {
-        handle.sticky_events(vec![event]);
+/// Hands a call sticky membership events that sync brought, all at once
+/// so that the call does not see a member come and go that an event
+/// further on has leaving.
+async fn feed_sticky(room: &Room, handle: &Handle, events: Vec<SyncStickyEvent>) {
+    let now_ms = SdkRuntime.now_ms();
+    let mut counting = Vec::new();
+    for event in events.into_iter().filter_map(|e| e.into_sticky(now_ms)) {
+        if !has_left(room, &event.sender).await {
+            counting.push(event);
+        }
+    }
+    if !counting.is_empty() {
+        handle.sticky_events(counting);
     }
 }
 
@@ -348,11 +354,8 @@ pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Cal
     // homeserver without them has none to give.
     match sdk_client.sticky_events(room.room_id().as_str()).await {
         Ok(events) => {
-            for event in events {
-                if let Ok(event) = serde_json::from_value(event) {
-                    feed_sticky(room, &handle, event).await;
-                }
-            }
+            let events = events.into_iter().map(serde_json::from_value);
+            feed_sticky(room, &handle, events.filter_map(Result::ok).collect()).await;
         }
         Err(error) => debug!(%error, "could not ask for the sticky events of the room"),
     }
@@ -412,14 +415,14 @@ fn watch(room: &Room, members: &Arc<MemberState>, handle: &Handle) -> Vec<EventH
         let (room, handle) = (room.clone(), handle.clone());
         move |event: UnstableSticky| {
             let (room, handle) = (room.clone(), handle.clone());
-            async move { feed_sticky(&room, &handle, event.0).await }
+            async move { feed_sticky(&room, &handle, vec![event.0]).await }
         }
     });
     let stable_sticky_handler = client.add_room_event_handler(room.room_id(), {
         let (room, handle) = (room.clone(), handle.clone());
         move |event: StableSticky| {
             let (room, handle) = (room.clone(), handle.clone());
-            async move { feed_sticky(&room, &handle, event.0).await }
+            async move { feed_sticky(&room, &handle, vec![event.0]).await }
         }
     });
     let redaction_handler = client.add_room_event_handler(room.room_id(), {
