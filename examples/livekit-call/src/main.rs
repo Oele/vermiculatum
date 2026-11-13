@@ -5,7 +5,8 @@
 //!
 //! Takes `HOMESERVER`, `USERNAME`, `PASSWORD` and `ROOM_ID` from the
 //! environment, and optionally `SECONDS`, how long to stay in the call. With
-//! `STICKY` set its membership goes out as sticky events.
+//! `STICKY` set its membership goes out as sticky events, and with `KEYS`
+//! set it encrypts its media in a room that is not encrypted too.
 
 #![recursion_limit = "256"]
 
@@ -62,7 +63,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     // The Matrix side: announce ourselves and start exchanging keys.
+    let encrypted = matrix_room.latest_encryption_state().await?.is_encrypted();
     let mut config = vermiculatum_matrix_sdk::default_config(&matrix_room).await?;
+    // Some clients encrypt their media in every room.
+    let encrypted = encrypted || env::var_os("KEYS").is_some();
+    if encrypted {
+        config.keys.get_or_insert_default();
+    }
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
     }
@@ -71,7 +78,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // The media side. The keys vermiculatum hands us go into LiveKit's key
     // provider, set up the way MSC4195 says.
-    let encrypted = matrix_room.latest_encryption_state().await?.is_encrypted();
     let key_provider = KeyProvider::new(KeyProviderOptions {
         key_ring_size: 256,
         key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
