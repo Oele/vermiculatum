@@ -198,20 +198,27 @@ impl SyncEvent for SyncKeyEvent {
     type IsPrefix = False;
 }
 
+/// How to be in a call in a room when nothing else is asked for: with media
+/// keys if the room is encrypted, and everything else as usual. A starting
+/// point for a configuration of one's own.
+pub async fn default_config(room: &Room) -> Result<Config, Error> {
+    let encrypted = room.latest_encryption_state().await?.is_encrypted();
+    Ok(Config {
+        keys: encrypted.then(Default::default),
+        ..Config::default()
+    })
+}
+
 /// Joins the call of a slot in a room, and stays in it in the background.
 ///
 /// The client has to be syncing for the call to see who else is there and
-/// to receive their keys. Without a `config`, the call has media keys if
-/// the room is encrypted and everything else is as usual.
+/// to receive their keys. Without a `config`, [`default_config`] is used.
 pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Call, Error> {
     let client = room.client();
     let sdk_client = SdkClient::new(client.clone()).ok_or(Error::NotLoggedIn)?;
     let mut config = match config {
         Some(config) => config,
-        None => Config {
-            keys: (room.latest_encryption_state().await?.is_encrypted()).then(Default::default),
-            ..Config::default()
-        },
+        None => default_config(room).await?,
     };
     if config.transports.is_empty() {
         config.transports = sdk_client.rtc_transports().await?;

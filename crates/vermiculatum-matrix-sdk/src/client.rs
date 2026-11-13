@@ -317,6 +317,20 @@ impl MatrixClient for SdkClient {
         Ok(response.event_id.to_string())
     }
 
+    async fn send_room_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        content: Value,
+    ) -> Result<String, Error> {
+        let room = self
+            .client
+            .get_room(<&RoomId>::try_from(room_id)?)
+            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
+        let response = room.send_raw(event_type, content).await?;
+        Ok(response.response.event_id.to_string())
+    }
+
     async fn rtc_transports(&self) -> Result<Vec<Transport>, Error> {
         for path in [
             "/_matrix/client/v1/rtc/transports",

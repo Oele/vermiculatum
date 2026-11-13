@@ -2,6 +2,7 @@
 //!
 //! Takes `HOMESERVER`, `USERNAME`, `PASSWORD` and `ROOM_ID` from the
 //! environment, and optionally `SECONDS`, how long to stay in the call. With
+//! `RING` set it rings the others if it is the one to start the call. With
 //! `ABANDON` set it does not leave but just exits, as a device does whose
 //! battery runs out.
 
@@ -17,6 +18,7 @@ use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
 use vermiculatum::Slot;
 use vermiculatum::call::Event;
+use vermiculatum::notification::Kind;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -45,7 +47,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         async move { client.sync(settings).await }
     });
 
-    let mut call = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), None).await?;
+    let mut config = vermiculatum_matrix_sdk::default_config(&room).await?;
+    if env::var_os("RING").is_some() {
+        config.notify = Some(Kind::Ring);
+    }
+    let mut call = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), Some(config)).await?;
     let stay = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(stay);
     loop {

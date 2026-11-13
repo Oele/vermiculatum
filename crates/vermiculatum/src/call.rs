@@ -18,6 +18,7 @@ use tracing::{debug, warn};
 
 use crate::client::{ClientError, Device, ErrorKind, MatrixClient};
 use crate::keys::{self, KeyManager, MediaKey};
+use crate::notification::{self, Notification};
 use crate::room_state::{self, MemberEvent, Membership};
 use crate::upkeep::{self, Request, Response, Status, Upkeep};
 use crate::{Slot, Transport, livekit};
@@ -40,6 +41,9 @@ pub struct Config {
     pub transports: Vec<Transport>,
     /// How to keep our membership.
     pub upkeep: upkeep::Config,
+    /// Whether to tell the room when we are the one to start the call, and
+    /// how insistently. Nobody is told when the call was already going.
+    pub notify: Option<notification::Kind>,
     /// How to hand out media keys, or `None` for a call without media
     /// encryption, which is what a call in an unencrypted room is.
     pub keys: Option<keys::Config>,
@@ -193,6 +197,9 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         let keys = config
             .keys
             .map(|config| KeyManager::new(config, self.room_id.clone(), own.clone(), identities));
+        let announcement = config
+            .notify
+            .map(|kind| (kind, config.upkeep.intent.clone()));
         let upkeep = Upkeep::new(
             config.upkeep,
             own.user_id.clone(),
@@ -200,13 +207,14 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             self.slot.clone(),
             transports,
         );
-        self.drive(upkeep, keys, &own, inputs).await
+        self.drive(upkeep, keys, announcement, &own, inputs).await
     }
 
     async fn drive(
         &self,
         mut upkeep: Upkeep,
         mut keys: Option<KeyManager>,
+        mut announcement: Option<(notification::Kind, Option<String>)>,
         own: &Device,
         mut inputs: UnboundedReceiver<Input>,
     ) -> Result<(), Error<C::Error>> {
@@ -215,6 +223,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         let mut status = None;
         let mut upkeep_request = pin!(Fuse::terminated());
         let mut key_request = pin!(Fuse::terminated());
+        let mut notification_request = pin!(Fuse::terminated());
         loop {
             let now_ms = self.runtime.now_ms();
 
@@ -227,6 +236,15 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     .find(|m| m.user_id == own.user_id && m.device_id() == own.device_id);
                 if let Some(ours) = ours {
                     upkeep.own_membership_seen(ours.created_ts);
+                }
+                // Telling the room is for whoever is first in the call, and
+                // nobody's job once there are others.
+                if members.len() > usize::from(ours.is_some()) {
+                    announcement = None;
+                } else if let (Some(ours), Some((kind, intent))) = (ours, announcement.take()) {
+                    let content =
+                        Notification::new(&self.slot, kind, intent, &ours.event_id, now_ms);
+                    notification_request.set(self.notify(content).fuse());
                 }
                 if let Some(keys) = &mut keys {
                     keys.set_memberships(&members);
@@ -284,6 +302,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                         keys.sent(self.runtime.now_ms(), succeeded);
                     }
                 }
+                () = notification_request => {}
                 input = inputs.next() => match input {
                     Some(Input::RoomState(events)) => room_state = events,
                     Some(Input::KeyMessage { sender, sender_device, content }) => {
@@ -301,6 +320,17 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     fn emit(&self, event: Event) {
         // The application is free not to listen.
         let _ = self.events.unbounded_send(event);
+    }
+
+    async fn notify(&self, notification: Notification) {
+        let content = serde_json::to_value(notification).expect("a notification is plain JSON");
+        let sent = self
+            .client
+            .send_room_event(&self.room_id, notification::EVENT_TYPE, content)
+            .await;
+        if let Err(error) = sent {
+            warn!(%error, "could not tell the room about the call");
+        }
     }
 
     async fn perform(&self, request: Request) -> Result<Response, ErrorKind> {

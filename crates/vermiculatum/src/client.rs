@@ -28,6 +28,15 @@ pub trait MatrixClient {
         content: Value,
     ) -> impl Future<Output = Result<String, Self::Error>>;
 
+    /// Sends an ordinary event to a room, encrypted if the room is, and
+    /// returns its event ID.
+    fn send_room_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        content: Value,
+    ) -> impl Future<Output = Result<String, Self::Error>>;
+
     /// The transports the user's homeserver offers, in its order of
     /// preference. Empty if it offers none.
     fn rtc_transports(&self) -> impl Future<Output = Result<Vec<Transport>, Self::Error>>;

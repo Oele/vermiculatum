@@ -27,6 +27,8 @@ What is there, in the room-state format of membership
 - per-member media keys, sent to the other members' devices in Olm-encrypted
   to-device messages, and replaced as members come and go.
 
+- telling the room that a call has started, so that other clients ring or
+  notify (MSC4075);
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
   or from the standalone token service that came before.
 

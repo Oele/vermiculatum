@@ -10,6 +10,7 @@
 //!
 //! - [`room_state`] and [`livekit`] are the formats: what a membership event
 //!   looks like and how its transports are read.
+//! - [`notification`] is the event that makes the other clients ring.
 //! - [`upkeep`] and [`keys`] are state machines without I/O or a clock. They
 //!   say what to send when, to keep our membership alive and to exchange
 //!   media keys.
@@ -20,6 +21,7 @@ pub mod call;
 mod client;
 pub mod keys;
 pub mod livekit;
+pub mod notification;
 pub mod room_state;
 mod slot;
 mod transport;

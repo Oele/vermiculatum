@@ -55,6 +55,7 @@ struct World {
     delayed_leave: RefCell<Option<DelayedLeave>>,
     scheduled: Cell<u32>,
     key_messages: RefCell<Vec<(Vec<Device>, Value)>>,
+    room_events: RefCell<Vec<(String, Value)>>,
 }
 
 impl World {
@@ -68,6 +69,7 @@ impl World {
             delayed_leave: RefCell::default(),
             scheduled: Cell::new(0),
             key_messages: RefCell::default(),
+            room_events: RefCell::default(),
         }
     }
 
@@ -145,6 +147,20 @@ impl MatrixClient for &World {
     fn rtc_transports(&self) -> impl Future<Output = Result<Vec<Transport>, Refused>> {
         let transport = json!({ "type": "livekit", "livekit_service_url": "https://jwt" });
         ready(Ok(vec![serde_json::from_value(transport).unwrap()]))
+    }
+
+    fn send_room_event(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        content: Value,
+    ) -> impl Future<Output = Result<String, Refused>> {
+        assert_eq!(room_id, ROOM);
+        ready(self.request().map(|()| {
+            let mut room_events = self.room_events.borrow_mut();
+            room_events.push((event_type.to_owned(), content));
+            "$sent".to_owned()
+        }))
     }
 
     fn livekit_token(
@@ -577,4 +593,69 @@ fn does_not_start_without_a_transport() {
     let end = pass(&world, &mut call, 1_000);
     assert!(matches!(end, Some(Err(call::Error::NoTransport))));
     assert!(world.membership.borrow().is_none());
+}
+
+#[test]
+fn rings_the_room_when_it_starts_the_call() {
+    let world = World::new();
+    let config = Config {
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let (handle, _events, call) = call::start(
+        &world,
+        &world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    );
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+
+    // Once our membership is seen in the room, with nobody else there.
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    let room_events = world.room_events.borrow();
+    let [(event_type, content)] = &room_events[..] else {
+        panic!("expected one event, got {room_events:?}");
+    };
+    assert_eq!(event_type, "org.matrix.msc4075.rtc.notification");
+    assert_eq!(content["notification_type"], "ring");
+    assert_eq!(content["m.call.intent"], "video");
+    assert_eq!(content["slot_id"], "m.call#ROOM");
+    assert!(
+        content["m.relates_to"]["event_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("$mine")
+    );
+}
+
+#[test]
+fn does_not_ring_for_a_call_that_was_already_going() {
+    let world = World::new();
+    let config = Config {
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let (handle, _events, call) = call::start(
+        &world,
+        &world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    );
+    let mut call = pin!(call);
+    handle.room_state(vec![other("@them:example.com", "THEIRS", world.now.get())]);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    let them = other("@them:example.com", "THEIRS", world.now.get());
+    handle.room_state(world.room_state(std::slice::from_ref(&them)));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    // Not even when they leave us alone in it.
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
 }

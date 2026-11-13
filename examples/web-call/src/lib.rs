@@ -80,11 +80,7 @@ async fn call(
     ));
 
     let mut stay = Box::pin(sleep(Duration::from_secs(seconds.into())).fuse());
-    loop {
-        let event = match select(call.events().next(), &mut stay).await {
-            Either::Left((Some(event), _)) => event,
-            _ => break,
-        };
+    while let Either::Left((Some(event), _)) = select(call.events().next(), &mut stay).await {
         match event {
             Event::Status(status) => say(&format!("status: {status:?}")),
             Event::Members(members) => {
