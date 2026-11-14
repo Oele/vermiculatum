@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 futures-util = "0.3"
-livekit = { version = "0.10.1", features = ["rustls-tls-native-roots"] }
+livekit = { version = "0.11.0", features = ["rustls-tls-native-roots"] }
 matrix-sdk = { version = "0.19.1", default-features = false, features = ["e2e-encryption", "rustls-aws-lc-rs"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

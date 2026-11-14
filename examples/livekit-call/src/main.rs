@@ -161,7 +161,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // What we send is encrypted with the key of the index its cryptor
         // is at, and LiveKit leaves moving that along to us: without it
         // our media stays on a key that newcomers never got.
-        if let Some(index) = own_key_index {
+        // `NO_KEY_INDEX` leaves it out, to see what happens then.
+        if let Some(index) = own_key_index.filter(|_| env::var_os("NO_KEY_INDEX").is_none()) {
             let own_identity = room.local_participant().identity();
             for ((identity, _), cryptor) in room.e2ee_manager().frame_cryptors() {
                 if identity == own_identity && cryptor.key_index() != index {
@@ -278,7 +279,8 @@ fn room_options(key_provider: Option<&KeyProvider>) -> RoomOptions {
     let mut options = RoomOptions::default();
     // Not every SFU has the newer signalling that goes with a single peer
     // connection, and the SDK does not fall back by itself everywhere.
-    options.single_peer_connection = false;
+    // `SINGLE_PC` leaves the SDK's own choice in place, to see how it fares.
+    options.single_peer_connection = env::var_os("SINGLE_PC").is_some();
     options.encryption = key_provider.map(|key_provider| E2eeOptions {
         encryption_type: EncryptionType::Gcm,
         key_provider: key_provider.clone(),
