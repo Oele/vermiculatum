@@ -96,7 +96,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // The media side. The keys vermiculatum hands us go into LiveKit's key
     // provider, set up the way MSC4195 says.
     let key_provider = KeyProvider::new(KeyProviderOptions {
-        key_ring_size: 256,
+        // `KEY_RING` is for trying another size than the MSC's.
+        key_ring_size: env::var("KEY_RING").map_or(Ok(256), |size| size.parse())?,
         key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
         ..KeyProviderOptions::default()
     });
