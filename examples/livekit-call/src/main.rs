@@ -87,6 +87,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let (Some(keys), Ok(seconds)) = (&mut config.keys, env::var("ROTATE_SECONDS")) {
         keys.rotation_interval_ms = Some(seconds.parse::<u64>()? * 1000);
     }
+    // For seeing which clients need more in a key message than the
+    // reference client sends.
+    if let (Some(keys), true) = (&mut config.keys, env::var_os("NO_KEY_SESSION").is_some()) {
+        keys.with_session = false;
+    }
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
     }

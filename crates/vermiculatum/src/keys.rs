@@ -57,6 +57,10 @@ pub struct Config {
     /// How old our key gets before it is replaced even though nobody came
     /// or went, while there is anyone to share it with. `None` for never.
     pub rotation_interval_ms: Option<u64>,
+    /// Whether key messages also say what session they are for and when
+    /// they were sent. The reference client's do not, but some clients do
+    /// not take a key without.
+    pub with_session: bool,
 }
 
 impl Default for Config {
@@ -66,6 +70,7 @@ impl Default for Config {
             rotation_grace_ms: 10_000,
             retry_ms: 3_000,
             rotation_interval_ms: Some(60 * 60 * 1000),
+            with_session: true,
         }
     }
 }
@@ -384,22 +389,22 @@ impl KeyManager {
 
         let outbound = self.outbound.as_ref().expect("there is a key");
         let media_key = json!({ "index": outbound.index, "key": STANDARD.encode(&outbound.key) });
-        let content = json!({
+        let mut content = json!({
             "room_id": self.room_id,
             "member_id": self.own_member_id,
             "media_key": media_key,
             // What deployed clients read instead of the two above.
             "keys": media_key,
             "member": { "claimed_device_id": self.own.device_id, "id": self.own_member_id },
-            // Not in the reference client's messages, but in those of
-            // others, which do not take a key without.
-            "session": {
+        });
+        if self.config.with_session {
+            content["session"] = json!({
                 "application": self.slot.application,
                 "call_id": self.slot.id,
                 "scope": "m.room",
-            },
-            "sent_ts": now_ms,
-        });
+            });
+            content["sent_ts"] = now_ms.into();
+        }
         let send = SendKey {
             recipients: recipients.iter().map(|r| r.device.clone()).collect(),
             content,
@@ -771,6 +776,23 @@ mod tests {
 
         manager.receive("@a:x", None, &good);
         assert!(matches!(manager.poll(0), Poll::Key(_)));
+    }
+
+    #[test]
+    fn leaves_the_session_out_when_told_to() {
+        let mut manager = manager_with(Config {
+            with_session: false,
+            ..Config::default()
+        });
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[member("@a:x", "A", 1)]);
+        let content = send(&mut manager, 100).content;
+        let mut fields: Vec<_> = content.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            ["keys", "media_key", "member", "member_id", "room_id"]
+        );
     }
 
     #[test]
