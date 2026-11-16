@@ -487,15 +487,22 @@ impl MatrixClient for SdkClient {
     }
 
     async fn rtc_transports(&self) -> Result<Vec<Transport>, Error> {
+        let mut listed = None;
         for path in [
             "/_matrix/client/v1/rtc/transports",
             "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports",
         ] {
-            if let Some(transports) = self.transports_at(path).await? {
-                return Ok(transports);
+            listed = self.transports_at(path).await?;
+            if listed.is_some() {
+                break;
             }
         }
-        // Homeservers from before the endpoint list them in their well-known.
+        if let Some(transports) = listed.filter(|transports| !transports.is_empty()) {
+            return Ok(transports);
+        }
+        // Homeservers from before the endpoint list them in their well-known,
+        // and so do some that have it: Synapse lists there only what its own
+        // configuration names, which is nothing unless it was told.
         let advertised = self.client.well_known_rtc_transports().await?;
         Ok(advertised
             .iter()

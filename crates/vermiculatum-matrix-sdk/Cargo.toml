@@ -24,6 +24,7 @@ matrix-sdk = { version = "0.19.1", default-features = false, features = ["rustls
 futures-util.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wiremock = "0.6"
 
 [lints]
 workspace = true
