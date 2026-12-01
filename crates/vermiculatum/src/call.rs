@@ -352,6 +352,10 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             // Memberships lapse by themselves, so look at them every time.
             let current = self.members(&mut seen, now_ms);
             if current != members {
+                if upkeep.is_joined() && self.someone_joined(&members, &current, own, format) {
+                    debug!("someone joined: sending our membership again");
+                    upkeep.renew_early();
+                }
                 members = current;
                 if let Some(keys) = &mut keys {
                     keys.set_memberships(&members);
@@ -434,6 +438,22 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 () = sleep.fuse() => {}
             }
         }
+    }
+
+    /// Whether someone joined who may not have the key to our encrypted
+    /// sticky membership, which then goes out again for them. A renewal of
+    /// theirs is not someone joining, so two of us do not keep answering
+    /// each other.
+    fn someone_joined(&self, before: &[Member], now: &[Member], own: &Own, format: Format) -> bool {
+        let joined = |member: &Member| {
+            !own.is(member, format)
+                && !before.iter().any(|known| {
+                    known.user_id == member.user_id && known.member_id == member.member_id
+                })
+        };
+        format == Format::Sticky
+            && now.iter().any(joined)
+            && self.client.encrypts_sticky_events(&self.room_id)
     }
 
     /// Takes in what the application tells the call.

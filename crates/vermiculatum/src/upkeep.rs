@@ -209,6 +209,9 @@ pub struct Upkeep {
     delay_ms: u64,
     delayed: DelayedLeave,
     held: Option<Held>,
+    /// Whether to send the membership again at the next chance, before it
+    /// is due: see [`Self::renew_early`].
+    renew_early: bool,
     /// A join was sent whose outcome we never learnt: the membership may
     /// be in the room without us holding it.
     maybe_joined: bool,
@@ -248,6 +251,7 @@ impl Upkeep {
             sticky_member_id: None,
             delayed: DelayedLeave::Missing,
             held: None,
+            renew_early: false,
             maybe_joined: false,
             in_flight: None,
             retry_at: 0,
@@ -366,6 +370,17 @@ impl Upkeep {
         }
     }
 
+    /// Has the membership sent again at the next chance rather than shortly
+    /// before it lapses, for someone who may not be able to read it as it
+    /// was last sent: an encrypted membership can be read only by the
+    /// devices that were in the room when it went out. Only while it is
+    /// held, since a join to come goes out anew anyway.
+    pub fn renew_early(&mut self) {
+        if self.held.is_some() {
+            self.renew_early = true;
+        }
+    }
+
     /// What to do at `now_ms`.
     pub fn poll(&mut self, now_ms: u64) -> Poll {
         if self.finished {
@@ -476,7 +491,7 @@ impl Upkeep {
         // Renewing puts the membership back if the homeserver has ended it
         // meanwhile, so only do it while the delayed leave event is known to
         // be pending.
-        if now_ms >= renew_at && protected {
+        if (now_ms >= renew_at || self.renew_early) && protected {
             return Ok((
                 Sent::Renew,
                 self.membership(Some(started), held.periods + 1),
@@ -664,6 +679,7 @@ impl Upkeep {
                 self.retries = 0;
                 self.disconnected = false;
                 self.maybe_joined = false;
+                self.renew_early = false;
                 self.held = Some(Held {
                     joined_at: now_ms,
                     sent_at,
@@ -690,6 +706,7 @@ impl Upkeep {
         match outcome {
             Ok(response) => {
                 self.retries = 0;
+                self.renew_early = false;
                 held.periods += 1;
                 held.sent_at = sent_at;
                 held.event_id = sent_event_id(response).or(held.event_id.take());
@@ -850,6 +867,39 @@ mod tests {
         upkeep.handle(20, DONE);
         assert_eq!(upkeep.poll(20), Poll::Wait(Some(5_010)));
         upkeep
+    }
+
+    #[test]
+    fn sends_the_membership_again_early_when_asked() {
+        let mut upkeep = Upkeep::sticky(
+            Config::default(),
+            "@alice:example.com",
+            "DEVICE",
+            "member",
+            Slot::room_call(),
+            Vec::new(),
+        );
+        // Not before it is held: the join is still to go out.
+        upkeep.renew_early();
+        assert!(schedules(&upkeep.poll(0), 8_000));
+        upkeep.handle(0, scheduled("d1"));
+        let join = membership(&mut upkeep, 0);
+        upkeep.handle(10, DONE);
+        let restart = update("d1", DelayedEventAction::Restart, Some(2_000));
+        assert_eq!(upkeep.poll(10), restart);
+        upkeep.handle(20, DONE);
+        assert_eq!(upkeep.poll(20), Poll::Wait(Some(5_010)));
+
+        // Due in close to an hour, but sent again now, the same as before.
+        upkeep.renew_early();
+        assert_eq!(membership(&mut upkeep, 30), join);
+        upkeep.handle(40, DONE);
+        assert_eq!(upkeep.poll(40), restart);
+        upkeep.handle(50, DONE);
+        // Once, and the next renewal is counted from it.
+        assert_eq!(upkeep.poll(50), Poll::Wait(Some(5_040)));
+        let held = upkeep.held.as_ref().unwrap();
+        assert_eq!(upkeep.lapses_at(held), 30 + sticky::MAX_STICKY_MS);
     }
 
     #[test]

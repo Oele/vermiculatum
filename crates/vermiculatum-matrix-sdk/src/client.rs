@@ -1,13 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use matrix_sdk::Room;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::reqwest::{self, Method, StatusCode};
 use matrix_sdk::ruma::api::client::state::send_state_event;
 use matrix_sdk::ruma::api::error::{ErrorKind as RumaErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, TransactionId, UserId};
+use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, UserId};
 use matrix_sdk::{Client, HttpError};
 use matrix_sdk_base::crypto::CollectStrategy;
 use serde::Deserialize;
@@ -154,6 +156,12 @@ impl SdkClient {
             share_strategy: CollectStrategy::default(),
             delayed_events_generation: Arc::default(),
         })
+    }
+
+    fn room(&self, room_id: &str) -> Result<Room, Error> {
+        self.client
+            .get_room(<&RoomId>::try_from(room_id)?)
+            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))
     }
 
     /// Sets which devices of the other members get our media keys. By
@@ -401,22 +409,17 @@ impl MatrixClient for SdkClient {
         event_type: &str,
         content: Value,
     ) -> Result<String, Error> {
-        let room = self
-            .client
-            .get_room(<&RoomId>::try_from(room_id)?)
-            .ok_or_else(|| Error::UnknownRoom(room_id.to_owned()))?;
         // As with state events, when to try again is for the caller.
-        let response = room
+        let response = self
+            .room(room_id)?
             .send_raw(event_type, content)
             .with_request_config(RequestConfig::new().disable_retry())
             .await?;
         Ok(response.response.event_id.to_string())
     }
 
-    // Sticky events go out in the clear, also to an encrypted room, which
-    // gives away no more than a membership in room state does. Encrypting
-    // them takes a way to have matrix-rust-sdk encrypt an event for a room
-    // and leave the sending to us, which it does not have yet.
+    // matrix-rust-sdk encrypts a sticky event in an encrypted room, as the
+    // reference client does.
     async fn send_sticky_event(
         &self,
         room_id: &str,
@@ -424,28 +427,28 @@ impl MatrixClient for SdkClient {
         sticky_duration_ms: u64,
         content: Value,
     ) -> Result<String, Error> {
-        let parameter = self.sticky_parameter().await?;
-        let path = format!(
-            "/_matrix/client/v3/rooms/{}/send/{}/{}",
-            encode(room_id),
-            encode(event_type),
-            encode(TransactionId::new().as_str())
-        );
-        let query = [(parameter, sticky_duration_ms.to_string())];
+        // Asked first because the SDK would send the event without its
+        // stickiness to a homeserver that has no sticky events.
+        self.sticky_parameter().await?;
         let response = self
-            .request(Method::PUT, &path, &query, Some(&content))
+            .room(room_id)?
+            .send_raw(event_type, content)
+            .with_sticky_duration(Duration::from_millis(sticky_duration_ms))
+            .with_request_config(RequestConfig::new().disable_retry())
             .await?;
-        match response["event_id"].as_str() {
-            Some(event_id) => Ok(event_id.to_owned()),
-            None => Err(Error::Refused {
-                status: StatusCode::OK,
-                errcode: String::new(),
-                message: "the homeserver gave no event ID".to_owned(),
-                retry_after_ms: None,
-            }),
-        }
+        Ok(response.response.event_id.to_string())
     }
 
+    fn encrypts_sticky_events(&self, room_id: &str) -> bool {
+        self.room(room_id)
+            .is_ok_and(|room| room.encryption_state().is_encrypted())
+    }
+
+    // The delayed leave goes out in the clear, also to an encrypted room.
+    // Encrypted, it could be read only by the devices that were in the room
+    // when it was scheduled, not by those that joined since, and they would
+    // go on seeing us in the call for up to an hour after we vanished. It
+    // says no more than the id of our membership and that it ended.
     async fn schedule_delayed_sticky_event(
         &self,
         room_id: &str,

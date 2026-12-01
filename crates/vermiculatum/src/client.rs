@@ -39,9 +39,10 @@ pub trait MatrixClient {
 
     /// Sends an ordinary event to a room that stays sticky for
     /// `sticky_duration_ms` (MSC4354), and returns its event ID. It may be
-    /// encrypted if the room is, but what goes out this way is a call
-    /// membership, which is in the clear in room state too. On a homeserver without sticky events this must fail
-    /// as [`ErrorKind::Unsupported`] rather than send an event that is not
+    /// encrypted if the room is, as it is by the reference client; what goes
+    /// out this way is a call membership, which is in the clear in room
+    /// state. On a homeserver without sticky events this must fail as
+    /// [`ErrorKind::Unsupported`] rather than send an event that is not
     /// sticky.
     fn send_sticky_event(
         &self,
@@ -50,6 +51,16 @@ pub trait MatrixClient {
         sticky_duration_ms: u64,
         content: Value,
     ) -> impl Future<Output = Result<String, Self::Error>>;
+
+    /// Whether [`Self::send_sticky_event`] encrypts what it sends to the
+    /// room. A call there sends its sticky membership again when someone
+    /// joins it, since only the devices that were in the room when it went
+    /// out have the key to read it. A client that sends them in the clear
+    /// keeps the default.
+    fn encrypts_sticky_events(&self, room_id: &str) -> bool {
+        let _ = room_id;
+        false
+    }
 
     /// The transports the user's homeserver offers, in its order of
     /// preference. Empty if it offers none.
