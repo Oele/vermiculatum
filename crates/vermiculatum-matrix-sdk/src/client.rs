@@ -180,7 +180,7 @@ impl SdkClient {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let mut request = self.client.http_client().request(method, url);
+        let mut request = self.client.http_client().raw().request(method, url);
         if let Some(token) = self.client.access_token() {
             request = request.bearer_auth(token);
         }
@@ -249,6 +249,7 @@ impl SdkClient {
         let request = self
             .client
             .http_client()
+            .raw()
             .post(url)
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&body)?);

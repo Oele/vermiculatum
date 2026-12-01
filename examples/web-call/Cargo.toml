@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 futures-util = "0.3"
 gloo-timers = { version = "0.3", features = ["futures"] }
 js-sys = "0.3"
-matrix-sdk = { version = "0.19.1", default-features = false, features = ["e2e-encryption", "js"] }
+matrix-sdk = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "js"] }
 vermiculatum = { path = "../../crates/vermiculatum" }
 vermiculatum-matrix-sdk = { path = "../../crates/vermiculatum-matrix-sdk", features = ["js"] }
 wasm-bindgen = "=0.2.130"
