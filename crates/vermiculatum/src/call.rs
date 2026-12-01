@@ -20,7 +20,7 @@ use crate::client::{ClientError, Device, ErrorKind, MatrixClient};
 use crate::keys::{self, KeyManager, MediaKey};
 use crate::notification::{self, Notification};
 use crate::room_state::{self, MemberEvent};
-use crate::sticky::{self, Roster, StickyEvent};
+use crate::sticky::{self, Roster, StickyEvent, Unreadable};
 use crate::upkeep::{self, Request, Response, Status, Upkeep};
 use crate::{Format, Member, Slot, SlotState, Transport, livekit};
 
@@ -52,6 +52,12 @@ pub struct Config {
     /// encryption, which is what a call in an unencrypted room is.
     pub keys: Option<keys::Config>,
 }
+
+/// How long a call that would be the first to tell the room waits while
+/// there are sticky events that it cannot read, any of which may be a
+/// member it does not see yet. The key to one that was late, or a member
+/// sending its membership again for us, comes well within this.
+pub const UNREADABLE_WAIT_MS: u64 = 10_000;
 
 /// Something the application may want to know about the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +100,7 @@ pub enum Error<E: ClientError> {
 enum Input {
     RoomState(Vec<MemberEvent>),
     Sticky(Vec<StickyEvent>),
+    Unreadable(Vec<Unreadable>),
     Redacted(String),
     Slot(Option<Value>),
     KeyMessage {
@@ -134,6 +141,19 @@ impl Handle {
     /// room.
     pub fn sticky_events(&self, events: Vec<StickyEvent>) {
         self.send(Input::Sticky(events));
+    }
+
+    /// Tells the call which sticky events of the room it cannot read (yet),
+    /// all of them each time: those that came encrypted with a key that the
+    /// device does not have. Call this whenever that changes, and hand an
+    /// event to [`Self::sticky_events`] once it can be read. Leave out
+    /// those of users who are not in the room.
+    ///
+    /// Before telling the room that it started the call, a call waits a
+    /// while ([`UNREADABLE_WAIT_MS`]) for these to be read, since any of
+    /// them may be someone already in it.
+    pub fn unreadable_sticky_events(&self, events: Vec<Unreadable>) {
+        self.send(Input::Unreadable(events));
     }
 
     /// Tells the call the content of the slot event of its slot: the state
@@ -235,6 +255,27 @@ struct Seen {
     roster: Roster,
     slot_state: SlotState,
     room_state: Vec<MemberEvent>,
+    unreadable: Vec<Unreadable>,
+}
+
+impl Seen {
+    /// Whether some sticky event that cannot be read may be a member: one
+    /// that is sticky still, and that no later event of its sender took
+    /// the place of.
+    fn has_unreadable(&self, now_ms: u64) -> bool {
+        self.unreadable
+            .iter()
+            .any(|event| event.sticky_until > now_ms && !self.roster.overtakes(event, now_ms))
+    }
+}
+
+/// Telling the room that we started the call, while it is still to be
+/// done.
+struct Announcement {
+    kind: notification::Kind,
+    intent: Option<String>,
+    /// Until when to wait for what cannot be read yet, once we got to that.
+    hold_until: Option<u64>,
 }
 
 /// Our own device in the call.
@@ -309,9 +350,11 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 identities,
             )
         });
-        let announcement = config
-            .notify
-            .map(|kind| (kind, config.upkeep.intent.clone()));
+        let announcement = config.notify.map(|kind| Announcement {
+            kind,
+            intent: config.upkeep.intent.clone(),
+            hold_until: None,
+        });
         let (user_id, device_id, slot) = (
             own.user_id.clone(),
             own.device_id.clone(),
@@ -335,7 +378,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         &self,
         mut upkeep: Upkeep,
         mut keys: Option<KeyManager>,
-        mut announcement: Option<(notification::Kind, Option<String>)>,
+        mut announcement: Option<Announcement>,
         own: &Own,
         mut inputs: UnboundedReceiver<Input>,
     ) -> Result<(), Error<C::Error>> {
@@ -371,18 +414,15 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 None => upkeep.own_membership_missing(),
             }
             let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
-            let content = self.announcement(
-                &mut announcement,
-                &members,
-                ours,
-                upkeep.is_joined(),
-                now_ms,
-            );
+            let content =
+                self.announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
             if let Some(content) = content {
                 notification_request.set(self.notify(content).fuse());
             }
+            let held = announcement.as_ref().and_then(|a| a.hold_until);
             let mut wake_at = members.iter().map(|member| member.expires_ts).min();
             let mut wake_by = |at: Option<u64>| wake_at = wake_at.min(at).or(wake_at).or(at);
+            wake_by(held.filter(|&at| at > now_ms));
 
             match upkeep.poll(now_ms) {
                 upkeep::Poll::Request(request) => {
@@ -467,6 +507,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         match input {
             Some(Input::RoomState(events)) => seen.room_state = events,
             Some(Input::Sticky(events)) => seen.roster.extend(events),
+            Some(Input::Unreadable(events)) => seen.unreadable = events,
             Some(Input::Redacted(event_id)) => seen.roster.redact(&event_id),
             Some(Input::Slot(content)) => {
                 let slot_state = self.slot.state(content.as_ref());
@@ -503,6 +544,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             roster,
             slot_state,
             room_state,
+            ..
         } = seen;
         let mut members = roster.members(&self.slot, now_ms);
         if *slot_state == SlotState::Closed {
@@ -521,24 +563,36 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     }
 
     /// The notification to send now, if any. Telling the room is for
-    /// whoever is first in the call, once the room has the membership we
-    /// sent (`ours`), and nobody's job when there are others.
+    /// whoever is first in the call, once we are joined and the room has
+    /// the membership we sent (`ours`), and nobody's job when there are
+    /// others. While there are sticky events that we cannot read, which may
+    /// be others, it waits for them a while.
     fn announcement(
         &self,
-        announcement: &mut Option<(notification::Kind, Option<String>)>,
+        announcement: &mut Option<Announcement>,
         members: &[Member],
         ours: Option<&Member>,
-        joined: bool,
+        upkeep: &Upkeep,
+        seen: &Seen,
         now_ms: u64,
     ) -> Option<Notification> {
         if members.len() > usize::from(ours.is_some()) {
             *announcement = None;
         }
-        let ours = ours.filter(|_| joined)?;
-        let (kind, intent) = announcement.take()?;
-        let slot = &self.slot;
+        let ours = ours.filter(|_| upkeep.is_joined())?;
+        let waiting = announcement.as_mut()?;
+        if seen.has_unreadable(now_ms) {
+            let until = *waiting.hold_until.get_or_insert_with(|| {
+                debug!("waiting with telling the room for sticky events we cannot read yet");
+                now_ms + UNREADABLE_WAIT_MS
+            });
+            if now_ms < until {
+                return None;
+            }
+        }
+        let Announcement { kind, intent, .. } = announcement.take()?;
         Some(Notification::new(
-            slot,
+            &self.slot,
             kind,
             intent,
             &ours.event_id,

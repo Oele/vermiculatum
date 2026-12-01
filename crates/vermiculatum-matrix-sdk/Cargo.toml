@@ -7,11 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 matrix-sdk = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "experimental-send-custom-to-device", "unstable-msc4354"] }
-matrix-sdk-base = { version = "0.20.0", default-features = false, features = ["e2e-encryption"] }
+matrix-sdk-base = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "unstable-msc4354"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing.workspace = true
 vermiculatum = { path = "../vermiculatum", version = "0.1.0" }
 

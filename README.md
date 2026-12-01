@@ -53,7 +53,13 @@ says no more than the random id of our membership and that it ended.
 
 Sticky memberships that others sent encrypted are read, as far as the device
 has the key: one that was not in the room yet when a membership was sent
-cannot read it, and sees that member only once it is sent again.
+cannot read it, and sees that member only once it is sent again. A key that
+comes later than its event, even a sync later, still opens it: the event
+waits for it. With sliding sync, matrix-rust-sdk keeps the sticky events of
+a room itself, and those are read too. A call that would be the first to
+tell the room waits up to ten seconds while there are sticky events that it
+cannot read and that no later event of their sender has replaced, since one
+of them may be someone already in the call.
 
 ## Use
 

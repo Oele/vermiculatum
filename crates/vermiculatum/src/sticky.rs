@@ -47,6 +47,22 @@ pub struct StickyEvent {
     pub content: Value,
 }
 
+/// A sticky event that could not be read: one encrypted with a key that
+/// the device does not have, or not yet. What it is stays unknown until
+/// then, but in a room where a call is going it is likely a membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The ID of the event.
+    pub event_id: String,
+    /// The user who sent it.
+    pub sender: String,
+    /// When the sender's homeserver says it was sent, in milliseconds.
+    pub origin_server_ts: u64,
+    /// When it stops being sticky by our own clock, as for a
+    /// [`StickyEvent`].
+    pub sticky_until: u64,
+}
+
 impl StickyEvent {
     /// The key under which the event goes into a [`StickyMap`], if it has
     /// one.
@@ -374,6 +390,16 @@ impl Roster {
     /// The moment the next event stops being sticky, if there are any.
     pub fn next_expiry(&self) -> Option<u64> {
         self.map.next_expiry()
+    }
+
+    /// Whether `event` is likely no longer what counts of its sender:
+    /// there is a later membership event of theirs here, such as a leave,
+    /// which this crate sends in the clear, or a join sent again for us
+    /// to read.
+    pub fn overtakes(&self, event: &Unreadable, now_ms: u64) -> bool {
+        self.map.events(now_ms).any(|later| {
+            later.sender == event.sender && later.origin_server_ts > event.origin_server_ts
+        })
     }
 }
 

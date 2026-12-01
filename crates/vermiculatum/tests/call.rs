@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vermiculatum::call::{self, Config, Event, Events, Handle, Runtime};
 use vermiculatum::keys::{self, MediaKey};
 use vermiculatum::room_state::MemberEvent;
-use vermiculatum::sticky::{self, Roster, StickyEvent};
+use vermiculatum::sticky::{self, Roster, StickyEvent, Unreadable};
 use vermiculatum::upkeep::Status;
 use vermiculatum::{
     ClientError, DelayedEventAction, Device, ErrorKind, Format, MatrixClient, Member, Slot,
@@ -757,6 +757,95 @@ fn does_not_ring_for_a_call_that_was_already_going() {
     handle.room_state(world.room_state(&[]));
     assert!(pass(&world, &mut call, 1_000).is_none());
     assert!(world.room_events.borrow().is_empty());
+}
+
+/// Starts a call that rings the room if it is the first, with a sticky
+/// event of someone else in the room that it cannot read.
+fn start_ringing_beside_unreadable(
+    world: &World,
+) -> (
+    Handle,
+    impl Future<Output = Result<(), call::Error<Refused>>>,
+) {
+    let config = Config {
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let slot = Slot::room_call();
+    let (handle, _events, call) = call::start(world, world, ROOM.to_owned(), slot, false, config);
+    handle.unreadable_sticky_events(vec![Unreadable {
+        event_id: "$encrypted".to_owned(),
+        sender: "@them:example.com".to_owned(),
+        origin_server_ts: world.now.get() - 60_000,
+        sticky_until: world.now.get() + 30 * 60 * 1000,
+    }]);
+    (handle, call)
+}
+
+#[test]
+fn does_not_wait_for_what_a_later_event_of_its_sender_took_the_place_of() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    // They left the call they were in, in the clear.
+    let left = world.stick(
+        "@them:example.com",
+        world.now.get() - 30_000,
+        sticky::leave_content(&Slot::room_call(), "theirs"),
+    );
+    handle.sticky_events(world.sticky.borrow().clone());
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1, "{left} took its place");
+}
+
+#[test]
+fn does_not_ring_for_a_member_it_could_read_only_later() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 2_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+
+    // Its key came, or they sent their membership again for us.
+    let them = other("@them:example.com", "THEIRS", world.now.get());
+    handle.room_state(world.room_state(std::slice::from_ref(&them)));
+    handle.unreadable_sticky_events(Vec::new());
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
+fn rings_once_what_it_could_not_read_turns_out_to_be_no_member() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 2_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+
+    handle.unreadable_sticky_events(Vec::new());
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+#[test]
+fn rings_after_a_while_when_what_it_cannot_read_stays_so() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, call::UNREADABLE_WAIT_MS - 1).is_none());
+    assert!(world.room_events.borrow().is_empty());
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
 }
 
 fn start_sticky(
