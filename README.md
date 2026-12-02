@@ -59,7 +59,9 @@ waits for it. With sliding sync, matrix-rust-sdk keeps the sticky events of
 a room itself, and those are read too. A call that would be the first to
 tell the room waits up to ten seconds while there are sticky events that it
 cannot read and that no later event of their sender has replaced, since one
-of them may be someone already in the call.
+of them may be someone already in the call. If their sender sends another
+one after the call started, such as a leave when they hang up, they were in
+it, and the call does not ring at all.
 
 ## Use
 

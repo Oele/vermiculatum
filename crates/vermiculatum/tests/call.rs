@@ -801,6 +801,28 @@ fn does_not_wait_for_what_a_later_event_of_its_sender_took_the_place_of() {
 }
 
 #[test]
+fn does_not_ring_when_the_one_it_could_not_read_leaves_the_call_we_joined() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 2_000).is_none());
+    // They hang up while we are in their call, and their leave can be read:
+    // it takes the place of their membership, but they were there, so the
+    // call was not ours to announce.
+    world.stick(
+        "@them:example.com",
+        world.now.get(),
+        sticky::leave_content(&Slot::room_call(), "theirs"),
+    );
+    handle.sticky_events(world.sticky.borrow().clone());
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
 fn does_not_ring_for_a_member_it_could_read_only_later() {
     let world = World::new();
     let (handle, call) = start_ringing_beside_unreadable(&world);

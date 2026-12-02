@@ -267,6 +267,19 @@ impl Seen {
             .iter()
             .any(|event| event.sticky_until > now_ms && !self.roster.overtakes(event, now_ms))
     }
+
+    /// Whether a later event of the sender of some sticky event that cannot
+    /// be read was sent at `since_ms` or after, such as their leave when
+    /// they hang up: then they were there as we came into the call.
+    fn unreadable_overtaken_since(&self, since_ms: u64, now_ms: u64) -> bool {
+        self.unreadable.iter().any(|event| {
+            event.sticky_until > since_ms
+                && self
+                    .roster
+                    .overtaken_at(event, now_ms)
+                    .is_some_and(|at| at >= since_ms)
+        })
+    }
 }
 
 /// Telling the room that we started the call, while it is still to be
@@ -276,6 +289,8 @@ struct Announcement {
     intent: Option<String>,
     /// Until when to wait for what cannot be read yet, once we got to that.
     hold_until: Option<u64>,
+    /// When the call started.
+    since_ms: u64,
 }
 
 /// Our own device in the call.
@@ -354,6 +369,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             kind,
             intent: config.upkeep.intent.clone(),
             hold_until: None,
+            since_ms: self.runtime.now_ms(),
         });
         let (user_id, device_id, slot) = (
             own.user_id.clone(),
@@ -566,7 +582,8 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     /// whoever is first in the call, once we are joined and the room has
     /// the membership we sent (`ours`), and nobody's job when there are
     /// others. While there are sticky events that we cannot read, which may
-    /// be others, it waits for them a while.
+    /// be others, it waits for them a while; and once their sender sends
+    /// another event after we started, such as a leave, they were others.
     fn announcement(
         &self,
         announcement: &mut Option<Announcement>,
@@ -576,8 +593,12 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         seen: &Seen,
         now_ms: u64,
     ) -> Option<Notification> {
-        if members.len() > usize::from(ours.is_some()) {
+        let since_ms = announcement.as_ref()?.since_ms;
+        if members.len() > usize::from(ours.is_some())
+            || seen.unreadable_overtaken_since(since_ms, now_ms)
+        {
             *announcement = None;
+            return None;
         }
         let ours = ours.filter(|_| upkeep.is_joined())?;
         let waiting = announcement.as_mut()?;

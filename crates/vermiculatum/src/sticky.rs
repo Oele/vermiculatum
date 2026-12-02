@@ -397,9 +397,19 @@ impl Roster {
     /// which this crate sends in the clear, or a join sent again for us
     /// to read.
     pub fn overtakes(&self, event: &Unreadable, now_ms: u64) -> bool {
-        self.map.events(now_ms).any(|later| {
-            later.sender == event.sender && later.origin_server_ts > event.origin_server_ts
-        })
+        self.overtaken_at(event, now_ms).is_some()
+    }
+
+    /// When the latest of the later membership events of the sender of
+    /// `event` was sent, if there is one (see [`Self::overtakes`]).
+    pub fn overtaken_at(&self, event: &Unreadable, now_ms: u64) -> Option<u64> {
+        self.map
+            .events(now_ms)
+            .filter(|later| {
+                later.sender == event.sender && later.origin_server_ts > event.origin_server_ts
+            })
+            .map(|later| later.origin_server_ts)
+            .max()
     }
 }
 
