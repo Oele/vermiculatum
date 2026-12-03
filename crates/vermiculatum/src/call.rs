@@ -270,15 +270,32 @@ impl Seen {
 
     /// Whether a later event of the sender of some sticky event that cannot
     /// be read was sent at `since_ms` or after, such as their leave when
-    /// they hang up: then they were there as we came into the call.
+    /// they hang up: then they were there as we came into the call. The
+    /// later event counts whether we can read it or not.
     fn unreadable_overtaken_since(&self, since_ms: u64, now_ms: u64) -> bool {
         self.unreadable.iter().any(|event| {
             event.sticky_until > since_ms
                 && self
-                    .roster
-                    .overtaken_at(event, now_ms)
+                    .last_after(event, now_ms)
                     .is_some_and(|at| at >= since_ms)
         })
+    }
+
+    /// When the latest of the later sticky events of the sender of `event`
+    /// was sent, those we can read and those we cannot.
+    fn last_after(&self, event: &Unreadable, now_ms: u64) -> Option<u64> {
+        let unreadable = self
+            .unreadable
+            .iter()
+            .filter(|later| {
+                later.sender == event.sender && later.origin_server_ts > event.origin_server_ts
+            })
+            .map(|later| later.origin_server_ts);
+        self.roster
+            .overtaken_at(event, now_ms)
+            .into_iter()
+            .chain(unreadable)
+            .max()
     }
 }
 

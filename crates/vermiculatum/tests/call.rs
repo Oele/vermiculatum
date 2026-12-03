@@ -823,6 +823,35 @@ fn does_not_ring_when_the_one_it_could_not_read_leaves_the_call_we_joined() {
 }
 
 #[test]
+fn does_not_ring_when_the_one_it_could_not_read_leaves_unreadably_too() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 2_000).is_none());
+    // They hang up, and we cannot read their leave either: that they sent
+    // something after we came in still says they were there.
+    handle.unreadable_sticky_events(vec![
+        Unreadable {
+            event_id: "$encrypted".to_owned(),
+            sender: "@them:example.com".to_owned(),
+            origin_server_ts: world.now.get() - 63_000,
+            sticky_until: world.now.get() + 30 * 60 * 1000,
+        },
+        Unreadable {
+            event_id: "$encrypted-leave".to_owned(),
+            sender: "@them:example.com".to_owned(),
+            origin_server_ts: world.now.get(),
+            sticky_until: world.now.get() + 60 * 60 * 1000,
+        },
+    ]);
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
 fn does_not_ring_for_a_member_it_could_read_only_later() {
     let world = World::new();
     let (handle, call) = start_ringing_beside_unreadable(&world);
