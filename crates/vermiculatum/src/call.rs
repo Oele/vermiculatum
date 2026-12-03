@@ -47,6 +47,9 @@ pub struct Config {
     pub upkeep: upkeep::Config,
     /// Whether to tell the room when we are the one to start the call, and
     /// how insistently. Nobody is told when the call was already going.
+    /// Leave it out when answering a ring: the membership of whoever rang
+    /// may not have reached us yet, and then we would ring them in turn,
+    /// which they may take as a call once they hang up.
     pub notify: Option<notification::Kind>,
     /// How to hand out media keys, or `None` for a call without media
     /// encryption, which is what a call in an unencrypted room is.
