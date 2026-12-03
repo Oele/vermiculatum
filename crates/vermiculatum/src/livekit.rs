@@ -122,6 +122,44 @@ pub fn legacy_token_request(room_id: &str, device_id: &str, openid_token: &Value
     })
 }
 
+/// The standalone token services a homeserver vouches for in its
+/// `/.well-known/matrix/client`: the `livekit_service_url` of each LiveKit
+/// focus there.
+pub fn vouched_service_urls(well_known: &Value) -> Vec<&str> {
+    ["m.rtc_foci", "org.matrix.msc4143.rtc_foci"]
+        .into_iter()
+        .filter_map(|name| well_known[name].as_array())
+        .flatten()
+        .filter(|focus| {
+            matches!(
+                focus["type"].as_str(),
+                Some(TRANSPORT_TYPE | LEGACY_TRANSPORT_TYPE)
+            )
+        })
+        .filter_map(|focus| focus["livekit_service_url"].as_str())
+        .collect()
+}
+
+/// Whether a standalone token service may see our OpenID token, which
+/// proves to whoever holds it, for a while, that they are us. The service
+/// of another member's transport is named by that member, who may be anyone
+/// in the room; so it gets the token only if it is one of `own`, the
+/// transports of our own homeserver, or, over HTTPS, one that the
+/// homeserver of that member vouches for (`vouched`, see
+/// [`vouched_service_urls`]).
+pub fn may_show_openid_token(service_url: &str, own: &[Transport], vouched: &[&str]) -> bool {
+    let same = |other: &str| other.trim_end_matches('/') == service_url.trim_end_matches('/');
+    let ours = own.iter().any(|transport| {
+        LivekitTransport::from_transport(transport)
+            .and_then(|livekit| livekit.service_url)
+            .is_some_and(same)
+    });
+    let https = service_url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    ours || (https && vouched.iter().copied().any(same))
+}
+
 /// Picks the LiveKit transport to use out of a list: the first of the MSC's
 /// type, otherwise the first of the legacy type.
 pub fn select(transports: &[Transport]) -> Option<&Transport> {
@@ -186,6 +224,58 @@ mod tests {
 
     fn transport(value: serde_json::Value) -> Transport {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn reads_the_token_services_a_homeserver_vouches_for() {
+        let well_known = json!({
+            "m.homeserver": { "base_url": "https://matrix.example.org" },
+            "m.rtc_foci": [{ "type": "m.livekit", "livekit_service_url": "https://a.example.org" }],
+            "org.matrix.msc4143.rtc_foci": [
+                { "type": "livekit", "livekit_service_url": "https://b.example.org" },
+                { "type": "other", "livekit_service_url": "https://c.example.org" },
+                { "type": "livekit" },
+            ],
+        });
+        assert_eq!(
+            vouched_service_urls(&well_known),
+            ["https://a.example.org", "https://b.example.org"]
+        );
+        assert_eq!(vouched_service_urls(&json!([])), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn shows_our_openid_token_only_to_services_someone_vouches_for() {
+        let own = [transport(json!({
+            "type": "livekit",
+            "livekit_service_url": "http://localhost:8080/",
+        }))];
+        let vouched = ["https://jwt.example.org/", "http://plain.example.org"];
+        // Our own homeserver's, whatever its scheme.
+        assert!(may_show_openid_token("http://localhost:8080", &own, &[]));
+        // One the member's homeserver names, over HTTPS only.
+        assert!(may_show_openid_token(
+            "https://jwt.example.org",
+            &own,
+            &vouched
+        ));
+        assert!(may_show_openid_token(
+            "HTTPS://jwt.example.org/",
+            &own,
+            &["HTTPS://jwt.example.org"]
+        ));
+        assert!(!may_show_openid_token(
+            "http://plain.example.org",
+            &own,
+            &vouched
+        ));
+        // One the member made up.
+        assert!(!may_show_openid_token(
+            "https://evil.example.org",
+            &own,
+            &vouched
+        ));
+        assert!(!may_show_openid_token("https://jwt.example.org", &[], &[]));
     }
 
     #[test]

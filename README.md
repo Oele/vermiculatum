@@ -39,7 +39,11 @@ What is there:
 - telling the room that a call has started, so that other clients ring or
   notify (MSC4075);
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
-  or from the standalone token service that came before.
+  or from the standalone token service that came before. Such a service
+  sees our OpenID token, which proves who we are to whoever holds it, so it
+  gets it only when it is one of our own homeserver's, or one the
+  homeserver of the member vouches for in its well-known, over HTTPS: a
+  member cannot name a service of its own to collect it.
 
 In an encrypted room a sticky membership is sent encrypted, as the reference
 client sends its own (with matrix-rust-sdk 0.20's sticky sending). Only the

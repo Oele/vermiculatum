@@ -237,6 +237,13 @@ impl SdkClient {
         }
     }
 
+    /// The `/.well-known/matrix/client` of a homeserver, by its server name.
+    pub(crate) async fn well_known_of(&self, server: &str) -> Result<Value, Error> {
+        let url = format!("https://{server}/.well-known/matrix/client");
+        let request = self.client.http_client().raw().get(url);
+        answer(request.send().await?).await
+    }
+
     /// Gets into an SFU through the standalone token service of a
     /// transport: see [`livekit::legacy_token_request`]. Returns the URL of
     /// the SFU and the token.

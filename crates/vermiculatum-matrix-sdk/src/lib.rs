@@ -71,6 +71,9 @@ pub struct Call {
     room_id: String,
     slot: Slot,
     transports: Vec<Transport>,
+    /// The token services that the homeservers of members vouch for, by
+    /// server name, as far as we looked.
+    vouched: Mutex<HashMap<String, Vec<String>>>,
     handle: Handle,
     events: Events,
     task: JoinHandle<Result<(), CallError>>,
@@ -141,6 +144,13 @@ impl Call {
             .and_then(|livekit| livekit.service_url.map(ToOwned::to_owned));
         match (service_url, refusal) {
             (Some(service_url), _) => {
+                if !self.may_show_openid_token(&service_url, publisher).await {
+                    warn!(
+                        %publisher, %service_url,
+                        "not showing our OpenID token to a token service nobody vouches for"
+                    );
+                    return Ok(None);
+                }
                 let (url, jwt) = self
                     .client
                     .legacy_livekit_token(&service_url, &self.room_id)
@@ -150,6 +160,39 @@ impl Call {
             (None, Some(refusal)) => Err(refusal),
             (None, None) => Ok(None),
         }
+    }
+
+    /// Whether the standalone token service at `service_url`, where
+    /// `publisher` publishes, may see our OpenID token: see
+    /// [`livekit::may_show_openid_token`]. The homeserver of `publisher` is
+    /// asked what it vouches for unless the service is one of ours.
+    async fn may_show_openid_token(&self, service_url: &str, publisher: &str) -> bool {
+        if livekit::may_show_openid_token(service_url, &self.transports, &[]) {
+            return true;
+        }
+        let Some((_, server)) = publisher.split_once(':') else {
+            return false;
+        };
+        let known = lock(&self.vouched).get(server).cloned();
+        let vouched = match known {
+            Some(vouched) => vouched,
+            None => match self.client.well_known_of(server).await {
+                Ok(well_known) => {
+                    let vouched: Vec<String> = livekit::vouched_service_urls(&well_known)
+                        .into_iter()
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    lock(&self.vouched).insert(server.to_owned(), vouched.clone());
+                    vouched
+                }
+                Err(error) => {
+                    debug!(%server, %error, "could not read the well-known of a member's homeserver");
+                    Vec::new()
+                }
+            },
+        };
+        let vouched: Vec<&str> = vouched.iter().map(String::as_str).collect();
+        livekit::may_show_openid_token(service_url, &[], &vouched)
     }
 
     /// Leaves the call, and tells how it ended.
@@ -813,6 +856,7 @@ pub async fn join_with(
         room_id: room.room_id().to_string(),
         slot,
         transports,
+        vouched: Mutex::default(),
         handle,
         events,
         task: spawn(call),
@@ -940,8 +984,8 @@ fn watch(
 
 type MemberState = Mutex<HashMap<String, MemberEvent>>;
 
-fn lock(members: &MemberState) -> std::sync::MutexGuard<'_, HashMap<String, MemberEvent>> {
-    members.lock().expect("no panic while this is held")
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().expect("no panic while this is held")
 }
 
 /// Tells a call the membership events of the room, without those of users

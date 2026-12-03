@@ -1,1 +1,1 @@
-doc-valid-idents = ["LiveKit", "MatrixRTC", ".."]
+doc-valid-idents = ["LiveKit", "MatrixRTC", "OpenID", ".."]
