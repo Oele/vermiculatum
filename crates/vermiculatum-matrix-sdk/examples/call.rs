@@ -40,7 +40,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let room_id = env::var("ROOM_ID")?;
     let seconds = env::var("SECONDS").map_or(Ok(10), |seconds| seconds.parse())?;
 
-    let client = Client::builder().homeserver_url(homeserver).build().await?;
+    let client = Client::builder()
+        .homeserver_url(homeserver)
+        // So that a homeserver's logs tell it apart from other matrix-rust-sdk apps.
+        .user_agent(concat!("vermiculatum-example/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .await?;
     client
         .matrix_auth()
         .login_username(&username, &password)
