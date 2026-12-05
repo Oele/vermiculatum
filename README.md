@@ -136,8 +136,19 @@ that supports them, set `config.membership = vermiculatum_matrix_sdk::Format::St
 This uses `org.matrix.msc4143.rtc.member` by default. To send `m.rtc.member`,
 also set `config.sticky_event_type = vermiculatum_matrix_sdk::StickyEventType::Stable`.
 The call uses that name for joining, renewing and leaving, including the
-leave scheduled on the homeserver. A sticky membership has a random ID,
-available through `call.member_id()`.
+leave scheduled on the homeserver. Pass `Slot::room_call()` to `join`.
+In stable mode it sends `m.call#room` for the room call. Participants using
+the older `m.call#ROOM` appear in the same list. Other slot IDs remain
+case-sensitive. A sticky membership has a random ID, available through
+`call.member_id()`.
+
+The adapter accepts either the experimental `org.matrix.msc4354` flag or
+`org.matrix.msc4143.stable` from the homeserver's `/versions` response.
+In an encrypted room matrix-rust-sdk 0.20 sends encrypted membership with
+the MSC4354 duration parameter. On a server that advertises only stable RTC,
+the adapter checks that the server stored the encrypted event with the
+requested duration. If the server ignores that parameter, joining returns
+`Unsupported`.
 
 By default media keys are taken from any device of a member. `join_with`
 takes a `Trust` that narrows that to devices signed by their owner, or to

@@ -386,7 +386,6 @@ impl Roster {
     /// The devices in a slot at `now_ms`, longest in the call first.
     pub fn members(&mut self, slot: &Slot, now_ms: u64) -> Vec<Member> {
         self.map.expire(now_ms);
-        let slot_id = slot.slot_id();
         let mut joined = HashMap::new();
         let mut members = Vec::new();
         for event in self.map.events(now_ms) {
@@ -397,7 +396,7 @@ impl Roster {
             let since = self.joined_since.get(&key).copied();
             let since = since.map_or(event.origin_server_ts, |ts| ts.min(event.origin_server_ts));
             joined.insert(key, since);
-            if content.slot_id == slot_id {
+            if slot.matches_slot_id(&content.slot_id) {
                 members.push(Member::from_sticky(event, &content, since));
             }
         }
@@ -636,5 +635,41 @@ mod tests {
         assert_eq!(roster.members(&slot, 11_000).len(), 1);
         roster.redact("$2");
         assert_eq!(roster.members(&slot, 11_000), []);
+    }
+
+    #[test]
+    fn both_room_slot_spellings_share_a_roster_and_leave_independently() {
+        let slot = Slot::room_call();
+        let mut roster = Roster::default();
+        for (member, sender, slot_id) in [
+            ("legacy", "@alice:x", "m.call#ROOM"),
+            ("stable", "@bob:x", "m.call#room"),
+            ("mixed", "@carol:x", "m.call#Room"),
+            ("other", "@dan:x", "m.call#other"),
+        ] {
+            let mut content = join(member);
+            content["slot_id"] = slot_id.into();
+            roster.insert(event(
+                &format!("$join-{member}"),
+                sender,
+                1_000,
+                10_000,
+                content,
+            ));
+        }
+        let members = roster.members(&slot, 2_000);
+        let ids: Vec<_> = members.iter().map(|m| m.member_id.as_str()).collect();
+        assert_eq!(ids, ["legacy", "stable"]);
+
+        roster.insert(event(
+            "$leave",
+            "@alice:x",
+            2_000,
+            10_000,
+            leave_content(&slot, "legacy"),
+        ));
+        let members = roster.members(&slot, 2_000);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].member_id, "stable");
     }
 }

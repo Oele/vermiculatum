@@ -2,15 +2,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use matrix_sdk::Room;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::reqwest::{self, Method, StatusCode};
 use matrix_sdk::ruma::api::client::state::send_state_event;
 use matrix_sdk::ruma::api::error::{ErrorKind as RumaErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{DeviceId, IdParseError, RoomId, UserId};
+use matrix_sdk::ruma::{DeviceId, IdParseError, OwnedEventId, RoomId, TransactionId, UserId};
 use matrix_sdk::{Client, HttpError};
+use matrix_sdk::{EncryptionState, Room, RoomState};
 use matrix_sdk_base::crypto::CollectStrategy;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -54,6 +54,9 @@ pub enum Error {
     /// The client does not know the room.
     #[error("room {0} is not known to the client")]
     UnknownRoom(String),
+    /// The client is not joined to the room it was asked to send to.
+    #[error("not joined to room {0}")]
+    NotJoined(String),
     /// There is no SFU to publish on that we can get a token for.
     #[error("no SFU to publish on")]
     NoSfu,
@@ -131,6 +134,9 @@ const DELAYED_EVENT_UPDATE_PREFIXES: [Option<&str>; 3] = [
     Some("/_matrix/client/unstable/org.matrix.msc4140"),
     None,
 ];
+
+const STABLE_STICKY_PARAMETER: &str = "sticky_duration_ms";
+const MSC4354_STICKY_PARAMETER: &str = "org.matrix.msc4354.sticky_duration_ms";
 
 /// A logged-in matrix-rust-sdk client, as vermiculatum's Matrix client.
 #[derive(Clone, Debug)]
@@ -286,8 +292,13 @@ impl SdkClient {
         let versions = self
             .request(Method::GET, "/_matrix/client/versions", &[], None)
             .await?;
-        if versions["unstable_features"]["org.matrix.msc4354"] == true {
-            Ok("org.matrix.msc4354.sticky_duration_ms")
+        let features = &versions["unstable_features"];
+        if features["org.matrix.msc4354"] == true {
+            Ok(MSC4354_STICKY_PARAMETER)
+        } else if features["org.matrix.msc4143.stable"] == true {
+            // Stable RTC membership requires sticky events. Some homeservers
+            // advertise that support without the experimental MSC4354 flag.
+            Ok(STABLE_STICKY_PARAMETER)
         } else {
             Err(Error::Refused {
                 status: StatusCode::NOT_FOUND,
@@ -434,16 +445,73 @@ impl MatrixClient for SdkClient {
         sticky_duration_ms: u64,
         content: Value,
     ) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Sent {
+            event_id: OwnedEventId,
+        }
+
         // Asked first because the SDK would send the event without its
         // stickiness to a homeserver that has no sticky events.
-        self.sticky_parameter().await?;
-        let response = self
-            .room(room_id)?
+        let parameter = self.sticky_parameter().await?;
+        let room = self.room(room_id)?;
+        let duration = sticky_duration_ms.min(vermiculatum::sticky::MAX_STICKY_MS);
+        if parameter == STABLE_STICKY_PARAMETER {
+            if room.state() != RoomState::Joined {
+                return Err(Error::NotJoined(room_id.to_owned()));
+            }
+            let encryption = room.latest_encryption_state().await?;
+            if encryption.is_unknown() {
+                return Err(matrix_sdk::Error::InsufficientData.into());
+            }
+            if matches!(encryption, EncryptionState::NotEncrypted) {
+                // SDK 0.20 always serializes the MSC-prefixed query parameter.
+                let path = format!(
+                    "/_matrix/client/v3/rooms/{}/send/{}/{}",
+                    encode(room_id),
+                    encode(event_type),
+                    TransactionId::new(),
+                );
+                let response = self
+                    .request(
+                        Method::PUT,
+                        &path,
+                        &[(parameter, duration.to_string())],
+                        Some(&content),
+                    )
+                    .await?;
+                return Ok(serde_json::from_value::<Sent>(response)?
+                    .event_id
+                    .to_string());
+            }
+        }
+        let response = room
             .send_raw(event_type, content)
             .with_sticky_duration(Duration::from_millis(sticky_duration_ms))
             .with_request_config(RequestConfig::new().disable_retry())
             .await?;
-        Ok(response.response.event_id.to_string())
+        let event_id = response.response.event_id;
+        if parameter == STABLE_STICKY_PARAMETER {
+            // Only the SDK can prepare the encrypted event. A successful send
+            // alone does not tell us whether this server honored its prefixed parameter.
+            let path = format!(
+                "/_matrix/client/v3/rooms/{}/event/{}",
+                encode(room_id),
+                encode(event_id.as_str())
+            );
+            let event = self.request(Method::GET, &path, &[], None).await?;
+            let sticky = ["sticky", "msc4354_sticky"]
+                .into_iter()
+                .any(|key| event[key]["duration_ms"].as_u64() == Some(duration) && duration > 0);
+            if event["type"] != "m.room.encrypted" || !sticky {
+                return Err(Error::Refused {
+                    status: StatusCode::NOT_FOUND,
+                    errcode: "M_UNRECOGNIZED".to_owned(),
+                    message: "the homeserver did not confirm an encrypted sticky event".to_owned(),
+                    retry_after_ms: None,
+                });
+            }
+        }
+        Ok(event_id.to_string())
     }
 
     fn encrypts_sticky_events(&self, room_id: &str) -> bool {

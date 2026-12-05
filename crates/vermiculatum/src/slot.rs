@@ -42,9 +42,10 @@ pub struct Slot {
 impl Slot {
     /// The slot ID as MSC4143 has it, `{application}#{id}`, which is how a
     /// slot is named outside of room-state memberships. The call of the room
-    /// goes by the id `ROOM` there.
+    /// goes by the id `ROOM` in the original spelling. For a call's
+    /// configured spelling use [`crate::call::Config::wire_slot`].
     pub fn slot_id(&self) -> String {
-        let id = if self.application == CALL_APPLICATION && self.id.is_empty() {
+        let id = if self.is_room_call() {
             "ROOM"
         } else {
             &self.id
@@ -58,6 +59,20 @@ impl Slot {
             application: CALL_APPLICATION.to_owned(),
             id: String::new(),
         }
+    }
+
+    /// Whether this is the default call, with an empty classic Matrix `call_id`.
+    pub fn is_room_call(&self) -> bool {
+        self.application == CALL_APPLICATION && self.id.is_empty()
+    }
+
+    /// Whether an incoming wire slot ID names this slot. MSC4196 spells the
+    /// room call `m.call#room`, and deployed clients also use `m.call#ROOM`.
+    pub fn matches_slot_id(&self, slot_id: &str) -> bool {
+        if self.is_room_call() {
+            return matches!(slot_id, "m.call#room" | "m.call#ROOM");
+        }
+        slot_id.split_once('#') == Some((self.application.as_str(), self.id.as_str()))
     }
 
     /// Reads the content of the slot event of this slot, the one with

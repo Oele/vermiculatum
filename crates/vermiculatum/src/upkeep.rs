@@ -289,6 +289,11 @@ impl Upkeep {
         }
     }
 
+    /// The slot as it is named in the membership that we publish.
+    pub(crate) fn wire_slot(&self) -> &Slot {
+        &self.slot
+    }
+
     /// How long the membership is valid each time it is sent.
     fn period_ms(&self) -> u64 {
         match self.sticky_member_id {

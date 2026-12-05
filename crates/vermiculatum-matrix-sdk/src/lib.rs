@@ -70,7 +70,8 @@ pub type CallError = call::Error<Error>;
 pub struct Call {
     client: SdkClient,
     room_id: String,
-    slot: Slot,
+    /// The spelling used by this call's membership and SFU token requests.
+    wire_slot: Slot,
     transports: Vec<Transport>,
     /// The token services that the homeservers of members vouch for, by
     /// server name, as far as we looked.
@@ -123,7 +124,7 @@ impl Call {
             transport,
             publisher,
             &self.room_id,
-            &self.slot,
+            &self.wire_slot,
             self.client.user_id(),
             self.handle.member_id(),
         );
@@ -279,27 +280,66 @@ impl SyncEvent for StableSlot {
     type IsPrefix = False;
 }
 
-/// The content of the slot event of a slot as the client has it from sync,
-/// under either name of the event. `None` if the room has none.
-async fn slot_event(room: &Room, slot: &Slot) -> Result<Option<Value>, Error> {
-    for event_type in [
-        vermiculatum::SLOT_EVENT_TYPE,
-        vermiculatum::STABLE_SLOT_EVENT_TYPE,
-    ] {
-        let event_type = StateEventType::from(event_type);
-        let event = room.get_state_event(event_type, &slot.slot_id()).await?;
-        if let Some(RawAnySyncOrStrippedState::Sync(raw)) = event
-            && let Ok(event) = raw.deserialize_as_unchecked::<SyncSlotEvent>()
+/// State keys in order of preference. Only the default room call has an alias.
+fn slot_state_keys(slot: &Slot, wire_slot: &Slot) -> Vec<String> {
+    let mut keys = vec![wire_slot.slot_id()];
+    if slot.is_room_call() {
+        let other = if wire_slot.is_room_call() {
+            "m.call#room"
+        } else {
+            "m.call#ROOM"
+        };
+        keys.push(other.to_owned());
+    }
+    keys
+}
+
+struct SlotWatch {
+    room: Room,
+    handle: Handle,
+    keys: Vec<String>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl SlotWatch {
+    /// Use the same state-store snapshot selection after sync as on initial
+    /// join. A stale alias must not close a call with an open preferred slot.
+    async fn refresh(&self) -> Result<(), Error> {
+        let _guard = self.refresh_lock.lock().await;
+        for key in &self.keys {
+            for ty in [
+                vermiculatum::SLOT_EVENT_TYPE,
+                vermiculatum::STABLE_SLOT_EVENT_TYPE,
+            ] {
+                let event = self
+                    .room
+                    .get_state_event(StateEventType::from(ty), key)
+                    .await?;
+                if let Some(RawAnySyncOrStrippedState::Sync(raw)) = event
+                    && let Ok(event) = raw.deserialize_as_unchecked::<SyncSlotEvent>()
+                {
+                    self.handle.slot_event(Some(event.content));
+                    return Ok(());
+                }
+            }
+        }
+        self.handle.slot_event(None);
+        Ok(())
+    }
+
+    async fn updated(self: Arc<Self>, event: SyncSlotEvent) {
+        if self.keys.contains(&event.state_key)
+            && let Err(error) = self.refresh().await
         {
-            return Ok(Some(event.content));
+            warn!(%error, "could not read the call's slot state after sync");
         }
     }
-    Ok(None)
 }
 
 /// Opens a slot in a room, which is what lets memberships in sticky events
 /// count there for clients that go by slots. `encrypted` says whether media
 /// in it is to be encrypted with a key per member.
+/// Use [`Config::wire_slot`] for the state key chosen by a call configuration.
 ///
 /// Takes the power level for state events of
 /// [`vermiculatum::SLOT_EVENT_TYPE`], which ordinary members do not have
@@ -309,7 +349,7 @@ pub async fn open_slot(room: &Room, slot: &Slot, encrypted: bool) -> Result<(), 
 }
 
 /// Closes a slot in a room: memberships in sticky events no longer count
-/// there.
+/// there. Pass the same wire slot that was used to open it.
 pub async fn close_slot(room: &Room, slot: &Slot) -> Result<(), Error> {
     send_slot_event(room, slot, slot.closed_content()).await
 }
@@ -812,6 +852,7 @@ pub async fn join_with(
         config.transports = sdk_client.rtc_transports().await?;
     }
     let transports = config.transports.clone();
+    let wire_slot = config.wire_slot(&slot);
     let owned_state_keys = room
         .version()
         .is_some_and(|version| room_state::has_owned_state_keys(version.as_str()));
@@ -830,9 +871,15 @@ pub async fn join_with(
     let sticky = StickyFeed::new(room, &handle);
     let sdk_sticky = room.sticky_events().subscribe();
     let keys = client.encryption().room_keys_received_stream().await;
-    let handlers = watch(room, &slot, &members, &handle, &sticky, trust.accept_from);
+    let slots = Arc::new(SlotWatch {
+        room: room.clone(),
+        handle: handle.clone(),
+        keys: slot_state_keys(&slot, &wire_slot),
+        refresh_lock: tokio::sync::Mutex::new(()),
+    });
+    let handlers = watch(room, &slots, &members, &handle, &sticky, trust.accept_from);
     let sticky_task = spawn(sticky.clone().follow(sdk_sticky, keys)).abort_on_drop();
-    handle.slot_event(slot_event(room, &slot).await?);
+    slots.refresh().await?;
     // The sticky events that matrix-rust-sdk has of the room, which it
     // does with sliding sync, and those from before what sync shows of the
     // room. A homeserver without them has none to give.
@@ -855,7 +902,7 @@ pub async fn join_with(
     Ok(Call {
         client: sdk_client,
         room_id: room.room_id().to_string(),
-        slot,
+        wire_slot,
         transports,
         vouched: Mutex::default(),
         handle,
@@ -870,7 +917,7 @@ pub async fn join_with(
 /// what this returns is kept.
 fn watch(
     room: &Room,
-    slot: &Slot,
+    slots: &Arc<SlotWatch>,
     members: &Arc<MemberState>,
     handle: &Handle,
     sticky: &StickyFeed,
@@ -951,22 +998,12 @@ fn watch(
         }
     });
     let unstable_slot_handler = client.add_room_event_handler(room.room_id(), {
-        let (slot_id, handle) = (slot.slot_id(), handle.clone());
-        move |event: UnstableSlot| {
-            if event.0.state_key == slot_id {
-                handle.slot_event(Some(event.0.content));
-            }
-            ready(())
-        }
+        let slots = slots.clone();
+        move |event: UnstableSlot| slots.clone().updated(event.0)
     });
     let stable_slot_handler = client.add_room_event_handler(room.room_id(), {
-        let (slot_id, handle) = (slot.slot_id(), handle.clone());
-        move |event: StableSlot| {
-            if event.0.state_key == slot_id {
-                handle.slot_event(Some(event.0.content));
-            }
-            ready(())
-        }
+        let slots = slots.clone();
+        move |event: StableSlot| slots.clone().updated(event.0)
     });
     [
         unstable_slot_handler,

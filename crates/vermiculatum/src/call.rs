@@ -59,6 +59,24 @@ pub struct Config {
     pub keys: Option<keys::Config>,
 }
 
+impl Config {
+    /// The spelling of a slot to use in outgoing sticky memberships, call
+    /// notifications, slot state keys and RTC token requests. For the default
+    /// room call, stable sticky events use `m.call#room` as in MSC4196.
+    /// Keep passing the original logical slot to [`start`], since classic
+    /// membership and key exchanges identify that call with an empty ID.
+    pub fn wire_slot(&self, slot: &Slot) -> Slot {
+        let mut wire = slot.clone();
+        if self.membership == Format::Sticky
+            && self.sticky_event_type == sticky::EventType::Stable
+            && slot.is_room_call()
+        {
+            wire.id.push_str("room");
+        }
+        wire
+    }
+}
+
 /// How long a call that would be the first to tell the room waits while
 /// there are sticky events that it cannot read, any of which may be a
 /// member it does not see yet. The key to one that was late, or a member
@@ -364,6 +382,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         config: Config,
         inputs: UnboundedReceiver<Input>,
     ) -> Result<(), Error<C::Error>> {
+        let wire_slot = config.wire_slot(&self.slot);
         let transports = if config.transports.is_empty() {
             let offered = self.client.rtc_transports().await;
             offered.map_err(Error::Transports)?
@@ -396,16 +415,21 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             hold_until: None,
             since_ms: self.runtime.now_ms(),
         });
-        let (user_id, device_id, slot) = (
-            own.user_id.clone(),
-            own.device_id.clone(),
-            self.slot.clone(),
-        );
+        let (user_id, device_id) = (own.user_id.clone(), own.device_id.clone());
         let upkeep = match config.membership {
-            Format::RoomState => Upkeep::new(config.upkeep, user_id, device_id, slot, transports),
+            Format::RoomState => {
+                Upkeep::new(config.upkeep, user_id, device_id, wire_slot, transports)
+            }
             Format::Sticky => {
                 let config = config.upkeep;
-                Upkeep::sticky(config, user_id, device_id, &*member_id, slot, transports)
+                Upkeep::sticky(
+                    config,
+                    user_id,
+                    device_id,
+                    &*member_id,
+                    wire_slot,
+                    transports,
+                )
             }
         };
         let own = Own {
@@ -456,7 +480,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             }
             let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
             let content =
-                self.announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
+                Self::announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
             if let Some(content) = content {
                 notification_request.set(self.notify(content).fuse());
             }
@@ -610,7 +634,6 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     /// be others, it waits for them a while; and once their sender sends
     /// another event after we started, such as a leave, they were others.
     fn announcement(
-        &self,
         announcement: &mut Option<Announcement>,
         members: &[Member],
         ours: Option<&Member>,
@@ -638,7 +661,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         }
         let Announcement { kind, intent, .. } = announcement.take()?;
         Some(Notification::new(
-            &self.slot,
+            upkeep.wire_slot(),
             kind,
             intent,
             &ours.event_id,

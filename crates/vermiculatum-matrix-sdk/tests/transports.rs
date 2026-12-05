@@ -1,9 +1,8 @@
 //! Where the bridge finds the transports of a homeserver, against a homeserver
 //! that exists only in this file.
 
-use matrix_sdk::authentication::matrix::MatrixSession;
-use matrix_sdk::store::RoomLoadSettings;
-use matrix_sdk::{Client, SessionMeta, SessionTokens};
+mod common;
+
 use serde_json::{Value, json};
 use vermiculatum::MatrixClient;
 use vermiculatum_matrix_sdk::SdkClient;
@@ -21,33 +20,6 @@ fn unrecognized() -> ResponseTemplate {
 
 fn empty() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({ "transports": [] }))
-}
-
-/// A client logged in on `server` as a user of it, so that the well-known
-/// is looked for there too.
-async fn client(server: &MockServer) -> SdkClient {
-    let client = Client::builder()
-        .homeserver_url(server.uri())
-        .build()
-        .await
-        .unwrap();
-    let host = server.address().to_string();
-    let session = MatrixSession {
-        meta: SessionMeta {
-            user_id: format!("@a:{host}").try_into().unwrap(),
-            device_id: "DEVICE".into(),
-        },
-        tokens: SessionTokens {
-            access_token: "token".to_owned(),
-            refresh_token: None,
-        },
-    };
-    client
-        .matrix_auth()
-        .restore_session(session, RoomLoadSettings::default())
-        .await
-        .unwrap();
-    SdkClient::new(client).unwrap()
 }
 
 async fn serve(server: &MockServer, at: &str, response: ResponseTemplate) {
@@ -76,7 +48,8 @@ async fn well_known(server: &MockServer) {
 }
 
 async fn transports(server: &MockServer) -> Vec<Value> {
-    let found = client(server).await.rtc_transports().await.unwrap();
+    let client = SdkClient::new(common::client(server).await).unwrap();
+    let found = client.rtc_transports().await.unwrap();
     found
         .iter()
         .map(|transport| serde_json::to_value(transport).unwrap())

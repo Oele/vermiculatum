@@ -977,6 +977,7 @@ fn stable_sticky_membership_keeps_its_event_type_through_renewal_and_leave() {
         let config = Config {
             membership: Format::Sticky,
             sticky_event_type: sticky::EventType::Stable,
+            notify: Some(vermiculatum::notification::Kind::Ring),
             ..Config::default()
         };
         let (handle, _events, call) = call::start(
@@ -1001,15 +1002,20 @@ fn stable_sticky_membership_keeps_its_event_type_through_renewal_and_leave() {
             handle.leave();
             assert!(matches!(pass(&world, &mut call, 1_000), Some(Ok(()))));
         }
-        assert!(world.sticky_members().is_empty());
+        assert_eq!(world.sticky_members(), []);
         let events = world.sticky.borrow();
         let [join, renew, leave] = &events[..] else {
             panic!("expected a join, a renewal, and a leave");
         };
         assert_eq!(join.content["member"]["membership"], "join");
+        assert_eq!(join.content["slot_id"], "m.call#room");
         assert_eq!(join.content, renew.content);
         assert_eq!(leave.content["member"]["membership"], "leave");
+        assert_eq!(leave.content["slot_id"], "m.call#room");
         assert_eq!(leave.content["sticky_key"], handle.member_id());
+        let notices = world.room_events.borrow();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].1["slot_id"], "m.call#room");
     }
 }
 
@@ -1133,8 +1139,24 @@ fn fails_on_a_homeserver_without_sticky_events() {
 
 #[test]
 fn sees_members_in_both_formats_and_exchanges_keys_with_them() {
-    let world = World::new();
-    let (handle, mut events, call) = start_sticky(&world, Some(keys::Config::default()));
+    let world = World {
+        expected_sticky_type: "m.rtc.member",
+        ..World::new()
+    };
+    let config = Config {
+        keys: Some(keys::Config::default()),
+        membership: Format::Sticky,
+        sticky_event_type: sticky::EventType::Stable,
+        ..Config::default()
+    };
+    let (handle, mut events, call) = call::start(
+        &world,
+        &world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    );
     let mut call = pin!(call);
     assert!(pass(&world, &mut call, 1_000).is_none());
 
@@ -1187,6 +1209,7 @@ fn sees_members_in_both_formats_and_exchanges_keys_with_them() {
     recipients.sort_unstable();
     assert_eq!(recipients, ["A", "B", "C"]);
     assert_eq!(key_messages[0].1["member"]["id"], handle.member_id());
+    assert_eq!(key_messages[0].1["session"]["call_id"], "");
 
     // A key of the sticky member is matched to it by its member id.
     let own_key = &key_messages[0].1;
