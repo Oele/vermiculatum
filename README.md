@@ -70,27 +70,60 @@ either.
 
 ## Use
 
-With matrix-rust-sdk, for a `room` of a client that is syncing:
+With matrix-rust-sdk, pass a joined room from a client that is already syncing.
+This example follows the devices in a call and reports their number.
 
 ```rust
-let mut call = vermiculatum_matrix_sdk::join(&room, Slot::room_call(), None).await?;
-while let Some(event) = call.events().next().await {
-    match event {
-        Event::Status(status) => { /* joining, joined, disconnected, … */ }
-        Event::Members(members) => { /* who is in the call now */ }
-        Event::Key(key) => { /* hand it to the media layer */ }
+use futures_util::StreamExt;
+use matrix_sdk::Room;
+use vermiculatum::{call::Event, Slot};
+use vermiculatum_matrix_sdk::{join, Error};
+
+pub async fn follow_call(room: &Room) -> Result<(), Error> {
+    let mut call = join(room, Slot::room_call(), None).await?;
+    while let Some(event) = call.events().next().await {
+        match event {
+            Event::Status(status) => println!("{status:?}"),
+            Event::Members(members) => println!("{} devices in the call", members.len()),
+            Event::Key(_key) => { /* Pass the key to your media layer. */ }
+            Event::SlotClosed => break,
+            _ => {}
+        }
     }
+    Ok(())
 }
 ```
 
-`crates/vermiculatum-matrix-sdk/examples/call.rs` is a whole program around
-this. `examples/livekit-call` adds the media with LiveKit's Rust SDK: it gets
-into the SFU with `call.own_sfu()`, feeds the keys to LiveKit's key provider,
-publishes a test picture, or a camera and a microphone read through
-`ffmpeg`, and counts the frames it receives. It is a crate
-apart, outside the workspace, because that SDK brings all of WebRTC along.
-`examples/web-call` is the Matrix side once more, built for wasm and run in a
-browser.
+### Run the signalling example
+
+You need Rust and Cargo, a Matrix homeserver configured for MatrixRTC with a
+LiveKit SFU, and a test account that can log in with a password and has
+already joined the room. Use the room ID (starting with `!`), which you can
+find in the room settings. From the repository root, run these commands in Bash
+with your own homeserver, username and room ID.
+
+```bash
+export HOMESERVER='https://matrix.example.org'
+export USERNAME='test-user'
+export ROOM_ID='!your-room-id:example.org'
+read -rs -p 'Test account password: ' PASSWORD
+printf '\n'
+PASSWORD="$PASSWORD" cargo run --locked -p vermiculatum-matrix-sdk --example call
+unset PASSWORD
+```
+
+The [signalling example](crates/vermiculatum-matrix-sdk/examples/call.rs)
+joins the call, prints membership updates, then leaves after ten seconds
+and logs out. It can run with just one participant. To try it from a
+browser, follow the [WebAssembly example](examples/web-call/README.md).
+
+The separate [LiveKit media example](examples/livekit-call) uses the same
+four environment variables. Run `cargo run --locked --manifest-path examples/livekit-call/Cargo.toml`
+with those variables set to publish a test picture and count incoming frames.
+It can also publish video and audio from a camera and microphone through
+`ffmpeg`. Its build includes WebRTC.
+
+### Integrating media
 
 A media layer has two things to mind. A key that is our own (`key.own`) is
 the one to encrypt with from then on: LiveKit's SDKs keep sending with the
