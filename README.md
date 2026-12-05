@@ -25,7 +25,8 @@ What is there:
 - joining and leaving a call, and reading who is in it, in both formats of
   membership: the state event per device that deployed clients send
   (`org.matrix.msc3401.call.member`), and sticky events (MSC4354,
-  `org.matrix.msc4143.rtc.member`). One format is sent, both are read;
+  `org.matrix.msc4143.rtc.member` or `m.rtc.member`). One format is sent,
+  both are read;
 - keeping the membership alive: renewing it before it lapses, and a delayed
   leave event (MSC4140) by which the homeserver ends the membership of a
   device that vanished;
@@ -130,9 +131,13 @@ the one to encrypt with from then on: LiveKit's SDKs keep sending with the
 key index they were at until told otherwise. And every key comes with all
 the identities its device may have on an SFU, of which the SFU shows one.
 
-The sticky format is asked for with `config.membership = Format::Sticky`,
-and needs a homeserver with sticky events. The membership then goes by a
-random id, `call.member_id()`, instead of the device's.
+The default membership uses room state. To send sticky events on a homeserver
+that supports them, set `config.membership = vermiculatum_matrix_sdk::Format::Sticky`.
+This uses `org.matrix.msc4143.rtc.member` by default. To send `m.rtc.member`,
+also set `config.sticky_event_type = vermiculatum_matrix_sdk::StickyEventType::Stable`.
+The call uses that name for joining, renewing and leaving, including the
+leave scheduled on the homeserver. A sticky membership has a random ID,
+available through `call.member_id()`.
 
 By default media keys are taken from any device of a member. `join_with`
 takes a `Trust` that narrows that to devices signed by their owner, or to

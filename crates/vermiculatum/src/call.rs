@@ -43,6 +43,9 @@ pub struct Config {
     /// The format to send our membership in. Those of the others are read
     /// in both, whichever this is.
     pub membership: Format,
+    /// Event type for outgoing [`Format::Sticky`] joins, renewals and leaves,
+    /// including the leave scheduled on the homeserver.
+    pub sticky_event_type: sticky::EventType,
     /// How to keep our membership.
     pub upkeep: upkeep::Config,
     /// Whether to tell the room when we are the one to start the call, and
@@ -244,6 +247,7 @@ pub fn start<C: MatrixClient, R: Runtime>(
         slot,
         events: event_sender,
         request_timeout_ms: config.upkeep.request_timeout_ms,
+        sticky_event_type: config.sticky_event_type,
     };
     (handle, events, call.run(config, input_receiver))
 }
@@ -351,6 +355,7 @@ struct Call<C, R> {
     member_id: String,
     events: UnboundedSender<Event>,
     request_timeout_ms: u64,
+    sticky_event_type: sticky::EventType,
 }
 
 impl<C: MatrixClient, R: Runtime> Call<C, R> {
@@ -744,7 +749,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     self.client
                         .schedule_delayed_sticky_event(
                             room_id,
-                            sticky::EVENT_TYPE,
+                            self.sticky_event_type.as_str(),
                             sticky::MAX_STICKY_MS,
                             delay_ms,
                             content,
@@ -771,7 +776,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                     self.client
                         .send_sticky_event(
                             room_id,
-                            sticky::EVENT_TYPE,
+                            self.sticky_event_type.as_str(),
                             sticky::MAX_STICKY_MS,
                             content,
                         )

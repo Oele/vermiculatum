@@ -62,6 +62,7 @@ struct World {
     room_events: RefCell<Vec<(String, Value)>>,
     /// Whether the homeserver has sticky events.
     sticky_events: Cell<bool>,
+    expected_sticky_type: &'static str,
     /// The sticky membership events of the room, as they were sent.
     sticky: RefCell<Vec<StickyEvent>>,
 }
@@ -79,6 +80,7 @@ impl World {
             key_messages: RefCell::default(),
             room_events: RefCell::default(),
             sticky_events: Cell::new(true),
+            expected_sticky_type: "org.matrix.msc4143.rtc.member",
             sticky: RefCell::default(),
         }
     }
@@ -196,7 +198,7 @@ impl MatrixClient for &World {
     ) -> impl Future<Output = Result<String, Refused>> {
         assert_eq!(
             (room_id, event_type, sticky_duration_ms),
-            (ROOM, "org.matrix.msc4143.rtc.member", 3_600_000)
+            (ROOM, self.expected_sticky_type, 3_600_000)
         );
         let sent = self.request().and_then(|()| {
             if !self.sticky_events.get() {
@@ -219,7 +221,7 @@ impl MatrixClient for &World {
         assert_ne!(transaction_id, "");
         assert_eq!(
             (room_id, event_type, sticky_duration_ms),
-            (ROOM, "org.matrix.msc4143.rtc.member", 3_600_000)
+            (ROOM, self.expected_sticky_type, 3_600_000)
         );
         assert_eq!(content["member"]["membership"], "leave");
         let scheduled = self.request().and_then(|()| {
@@ -962,6 +964,53 @@ fn joins_and_leaves_with_sticky_events() {
     let last = world.sticky.borrow().last().cloned().unwrap();
     assert_eq!(last.content["member"]["membership"], "leave");
     assert_eq!(last.content["sticky_key"], handle.member_id());
+}
+
+#[test]
+fn stable_sticky_membership_keeps_its_event_type_through_renewal_and_leave() {
+    for delayed in [false, true] {
+        let world = World {
+            expected_sticky_type: "m.rtc.member",
+            ..World::new()
+        };
+        world.delayed_events.set(delayed);
+        let config = Config {
+            membership: Format::Sticky,
+            sticky_event_type: sticky::EventType::Stable,
+            ..Config::default()
+        };
+        let (handle, _events, call) = call::start(
+            &world,
+            &world,
+            ROOM.to_owned(),
+            Slot::room_call(),
+            false,
+            config,
+        );
+        let mut call = pin!(call);
+        assert!(pass(&world, &mut call, sticky::MAX_STICKY_MS).is_none());
+        assert_eq!(world.sticky_members().len(), 1);
+        assert_eq!(world.delayed_leave.borrow().is_some(), delayed);
+
+        if delayed {
+            // Stop polling the client and let the scheduled leave fire.
+            let fires_at = world.delayed_leave.borrow().as_ref().unwrap().fires_at;
+            world.now.set(fires_at);
+            world.tick();
+        } else {
+            handle.leave();
+            assert!(matches!(pass(&world, &mut call, 1_000), Some(Ok(()))));
+        }
+        assert!(world.sticky_members().is_empty());
+        let events = world.sticky.borrow();
+        let [join, renew, leave] = &events[..] else {
+            panic!("expected a join, a renewal, and a leave");
+        };
+        assert_eq!(join.content["member"]["membership"], "join");
+        assert_eq!(join.content, renew.content);
+        assert_eq!(leave.content["member"]["membership"], "leave");
+        assert_eq!(leave.content["sticky_key"], handle.member_id());
+    }
 }
 
 #[test]

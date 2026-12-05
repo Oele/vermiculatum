@@ -1,8 +1,8 @@
 //! Call membership in sticky events (MSC4354), the format of MSC4143 that
 //! is to replace the one in room state.
 //!
-//! A member announces itself with an ordinary room event of type
-//! [`EVENT_TYPE`] that the homeserver keeps delivering for as long as it is
+//! A member announces itself with an ordinary room event of the chosen
+//! [`EventType`] that the homeserver keeps delivering for as long as it is
 //! "sticky", at most an hour. Every such event has a sticky key, and of the
 //! events of one sender under one key only one counts: see [`StickyMap`].
 //! A member is in the call while the event that counts for its key is a
@@ -20,11 +20,30 @@ use crate::livekit::{self, LivekitTransport};
 use crate::member::Member;
 use crate::{Slot, Transport};
 
-/// The type of the membership event, as deployed.
+/// The MSC-prefixed type for sticky membership events.
 pub const EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
 
-/// The type of the membership event once MSC4143 is part of the spec.
+/// The unprefixed type for sticky membership events.
 pub const STABLE_EVENT_TYPE: &str = "m.rtc.member";
+
+/// Which event type to send for a sticky membership. Both names can be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventType {
+    /// `org.matrix.msc4143.rtc.member`, the original MSC4143 name.
+    #[default]
+    Msc4143,
+    /// `m.rtc.member`.
+    Stable,
+}
+
+impl EventType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Msc4143 => EVENT_TYPE,
+            Self::Stable => STABLE_EVENT_TYPE,
+        }
+    }
+}
 
 /// The longest an event stays sticky, whatever it asks for.
 pub const MAX_STICKY_MS: u64 = 60 * 60 * 1000;

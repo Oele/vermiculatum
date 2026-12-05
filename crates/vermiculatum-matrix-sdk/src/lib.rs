@@ -40,6 +40,7 @@ use vermiculatum::sticky::{self, StickyEvent, Unreadable};
 use vermiculatum::{ClientError, ErrorKind, MatrixClient, Member, Slot, Transport, keys};
 
 pub use vermiculatum::Format;
+pub use vermiculatum::sticky::EventType as StickyEventType;
 
 pub use client::{Error, SdkClient};
 pub use matrix_sdk_base::crypto::CollectStrategy;
