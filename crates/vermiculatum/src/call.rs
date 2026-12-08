@@ -322,6 +322,28 @@ impl Seen {
             .chain(unreadable)
             .max()
     }
+
+    /// When the membership event of `other` stopped counting: when the
+    /// event that took its place was sent, such as their leave. `None` if
+    /// nothing we know of did.
+    fn replaced_at(&self, other: &Other) -> Option<u64> {
+        match other.format {
+            Format::Sticky => {
+                let sticky_key = other.sticky_key.as_deref()?;
+                self.roster
+                    .replaced_at(&other.user_id, sticky_key, &other.event_id)
+            }
+            // The state key is not at hand, so go by the latest leave of
+            // the same user.
+            Format::RoomState => self
+                .room_state
+                .iter()
+                .filter(|event| event.sender == other.user_id && event.event_id != other.event_id)
+                .filter(|event| matches!(room_state::Membership::from_event(event), Ok(None)))
+                .map(|event| event.origin_server_ts)
+                .max(),
+        }
+    }
 }
 
 /// Telling the room that we started the call, while it is still to be
@@ -333,6 +355,64 @@ struct Announcement {
     hold_until: Option<u64>,
     /// When the call started.
     since_ms: u64,
+    /// Those we saw in the call besides us while waiting to tell the room.
+    others: Vec<Other>,
+}
+
+impl Announcement {
+    /// Takes in who else is in the call now. Returns whether any of them
+    /// turned out to be in it with us: one who is gone and whose
+    /// membership ended at the start of ours or after, or whose end we do
+    /// not know. One whose membership ended before ours started is what is
+    /// left of an earlier call, which the client may have learnt of only
+    /// after its join.
+    fn others_were_there(&mut self, others: &[&Member], seen: &Seen) -> bool {
+        for member in others {
+            if !self.others.iter().any(|o| o.event_id == member.event_id) {
+                self.others.push(Other::new(member, seen));
+            }
+        }
+        let since_ms = self.since_ms;
+        let mut were_there = false;
+        self.others.retain(|other| {
+            if others
+                .iter()
+                .any(|member| member.event_id == other.event_id)
+            {
+                return true;
+            }
+            if seen.replaced_at(other).is_none_or(|at| at >= since_ms) {
+                were_there = true;
+            }
+            false
+        });
+        were_there
+    }
+}
+
+/// Someone besides us in the call, as an [`Announcement`] keeps them.
+struct Other {
+    /// Their membership event.
+    event_id: String,
+    user_id: String,
+    format: Format,
+    /// The sticky key of their membership, in that format.
+    sticky_key: Option<String>,
+}
+
+impl Other {
+    fn new(member: &Member, seen: &Seen) -> Self {
+        let sticky_key = match member.format {
+            Format::Sticky => seen.roster.sticky_key_of(&member.event_id),
+            Format::RoomState => None,
+        };
+        Self {
+            event_id: member.event_id.clone(),
+            user_id: member.user_id.clone(),
+            format: member.format,
+            sticky_key: sticky_key.map(ToOwned::to_owned),
+        }
+    }
 }
 
 /// Our own device in the call.
@@ -414,6 +494,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             intent: config.upkeep.intent.clone(),
             hold_until: None,
             since_ms: self.runtime.now_ms(),
+            others: Vec::new(),
         });
         let (user_id, device_id) = (own.user_id.clone(), own.device_id.clone());
         let upkeep = match config.membership {
@@ -480,7 +561,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             }
             let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
             let content =
-                Self::announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
+                self.announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
             if let Some(content) = content {
                 notification_request.set(self.notify(content).fuse());
             }
@@ -630,10 +711,16 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     /// The notification to send now, if any. Telling the room is for
     /// whoever is first in the call, once we are joined and the room has
     /// the membership we sent (`ours`), and nobody's job when there are
-    /// others. While there are sticky events that we cannot read, which may
-    /// be others, it waits for them a while; and once their sender sends
-    /// another event after we started, such as a leave, they were others.
+    /// others: it waits while there are, and once one of them turns out to
+    /// have been in the call with us, it is not done at all. One who left
+    /// before we started was in an earlier call, which the client may learn
+    /// of in pieces; and an older membership of our own device is no one
+    /// else either. While there are sticky events that we cannot read,
+    /// which may be others, it waits for them a while; and once their
+    /// sender sends another event after we started, such as a leave, they
+    /// were others.
     fn announcement(
+        &self,
         announcement: &mut Option<Announcement>,
         members: &[Member],
         ours: Option<&Member>,
@@ -641,15 +728,27 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         seen: &Seen,
         now_ms: u64,
     ) -> Option<Notification> {
-        let since_ms = announcement.as_ref()?.since_ms;
-        if members.len() > usize::from(ours.is_some())
+        let waiting = announcement.as_mut()?;
+        let since_ms = waiting.since_ms;
+        let (user_id, device_id) = (self.client.user_id(), self.client.device_id());
+        let others: Vec<&Member> = members
+            .iter()
+            .filter(|member| member.user_id != user_id || member.device_id != device_id)
+            .collect();
+        if waiting.others_were_there(&others, seen)
             || seen.unreadable_overtaken_since(since_ms, now_ms)
+            || seen
+                .roster
+                .left_since(&self.slot, &self.member_id, since_ms, now_ms)
         {
+            debug!("not telling the room: others were in the call with us");
             *announcement = None;
             return None;
         }
+        if !waiting.others.is_empty() {
+            return None;
+        }
         let ours = ours.filter(|_| upkeep.is_joined())?;
-        let waiting = announcement.as_mut()?;
         if seen.has_unreadable(now_ms) {
             let until = *waiting.hold_until.get_or_insert_with(|| {
                 debug!("waiting with telling the room for sticky events we cannot read yet");

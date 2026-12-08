@@ -67,7 +67,11 @@ cannot read and that no later event of their sender has replaced, since one
 of them may be someone already in the call. If their sender sends another
 one after the call started, such as a leave when they hang up, they were in
 it, and the call does not ring at all, even when that one cannot be read
-either.
+either. Someone seen in the call holds the ring back as well, but only stops
+it once they turn out to have been there with us: a membership that ended
+before the call started is what is left of an earlier call in the room, which
+the client may learn of in pieces, such as a join it kept and a leave that
+sync brings later. An older membership of our own device never counts.
 
 ## Use
 

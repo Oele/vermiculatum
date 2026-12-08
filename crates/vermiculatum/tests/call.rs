@@ -901,6 +901,214 @@ fn rings_after_a_while_when_what_it_cannot_read_stays_so() {
     assert_eq!(world.room_events.borrow().len(), 1);
 }
 
+/// Starts a call in sticky events that rings the room if it is the first.
+fn start_sticky_ringing(
+    world: &World,
+) -> (
+    Handle,
+    impl Future<Output = Result<(), call::Error<Refused>>>,
+) {
+    let config = Config {
+        membership: Format::Sticky,
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let slot = Slot::room_call();
+    let (handle, _events, call) = call::start(world, world, ROOM.to_owned(), slot, false, config);
+    (handle, call)
+}
+
+/// A sticky membership event that someone sent at `at`.
+fn sticky_event(event_id: &str, sender: &str, at: u64, content: Value) -> StickyEvent {
+    StickyEvent {
+        event_id: event_id.to_owned(),
+        sender: sender.to_owned(),
+        origin_server_ts: at,
+        sticky_duration_ms: sticky::MAX_STICKY_MS,
+        sticky_until: at + sticky::MAX_STICKY_MS,
+        content,
+    }
+}
+
+/// The join and the leave of a device in a call of the room that was over
+/// by `before`: it joined seven minutes earlier and left a minute later.
+fn earlier_call(user: &str, device: &str, before: u64) -> (StickyEvent, StickyEvent) {
+    let slot = Slot::room_call();
+    let joined_at = before - 7 * 60 * 1000;
+    let join = sticky::join_content(user, device, "earlier", &slot, &[], None);
+    let leave = sticky::leave_content(&slot, "earlier");
+    (
+        sticky_event("$earlier-join", user, joined_at, join),
+        sticky_event("$earlier-leave", user, joined_at + 60_000, leave),
+    )
+}
+
+/// The notifications the call sent, and the ID of our sticky membership
+/// event.
+fn sticky_notifications(world: &World, handle: &Handle) -> (Vec<Value>, String) {
+    let notifications = world
+        .room_events
+        .borrow()
+        .iter()
+        .map(|(_, c)| c.clone())
+        .collect();
+    let ours = world.sticky.borrow().iter().find_map(|event| {
+        (event.content["sticky_key"] == handle.member_id()).then(|| event.event_id.clone())
+    });
+    (notifications, ours.expect("our membership was sent"))
+}
+
+/// Hands a call sticky events before its own membership goes out, as the
+/// bridge hands it what matrix-rust-sdk kept of the room while the
+/// homeserver is still to answer, and then lets the membership go out.
+fn before_joining(
+    world: &World,
+    handle: &Handle,
+    call: &mut Pin<&mut impl Future<Output = Result<(), call::Error<Refused>>>>,
+    events: Vec<StickyEvent>,
+) {
+    world.reachable.set(false);
+    handle.sticky_events(events);
+    assert!(pass(world, call, 1_000).is_none());
+    world.reachable.set(true);
+    assert!(pass(world, call, 5_000).is_none());
+    let sticky = world.sticky.borrow();
+    assert!(
+        sticky
+            .iter()
+            .any(|e| e.content["sticky_key"] == handle.member_id())
+    );
+}
+
+#[test]
+fn rings_beside_a_call_in_the_room_that_was_over_before_it_started() {
+    let world = World::new();
+    let (handle, call) = start_sticky_ringing(&world);
+    let mut call = pin!(call);
+    let (join, leave) = earlier_call(ME, "OLDDEVICE", world.now.get());
+    handle.sticky_events(vec![join, leave]);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    let (notifications, ours) = sticky_notifications(&world, &handle);
+    let [notification] = &notifications[..] else {
+        panic!("expected one notification, got {notifications:?}");
+    };
+    assert_eq!(notification["m.relates_to"]["event_id"], ours);
+}
+
+#[test]
+fn rings_when_the_leave_of_an_earlier_call_comes_after_its_join() {
+    // As when matrix-rust-sdk keeps the join of a device of ours from an
+    // earlier call, and sync brings its leave only after we started.
+    let world = World::new();
+    let (handle, call) = start_sticky_ringing(&world);
+    let mut call = pin!(call);
+    let (join, leave) = earlier_call(ME, "OLDDEVICE", world.now.get());
+    before_joining(&world, &handle, &mut call, vec![join]);
+    assert!(world.room_events.borrow().is_empty());
+    handle.sticky_events(vec![leave]);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    let (notifications, ours) = sticky_notifications(&world, &handle);
+    let [notification] = &notifications[..] else {
+        panic!("expected one notification, got {notifications:?}");
+    };
+    assert_eq!(notification["notification_type"], "ring");
+    assert_eq!(notification["m.relates_to"]["event_id"], ours);
+}
+
+#[test]
+fn rings_when_someone_elses_leave_of_an_earlier_call_comes_late() {
+    let world = World::new();
+    let (handle, call) = start_sticky_ringing(&world);
+    let mut call = pin!(call);
+    let (join, leave) = earlier_call("@them:example.com", "THEIRS", world.now.get());
+    before_joining(&world, &handle, &mut call, vec![join]);
+    assert!(world.room_events.borrow().is_empty());
+    handle.sticky_events(vec![leave]);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+#[test]
+fn does_not_ring_when_someone_who_was_there_as_it_started_leaves() {
+    let world = World::new();
+    let started = world.now.get();
+    let (handle, call) = start_sticky_ringing(&world);
+    let mut call = pin!(call);
+    let (join, _) = earlier_call("@them:example.com", "THEIRS", started);
+    before_joining(&world, &handle, &mut call, vec![join]);
+    // They hang up after we came in: they were in the call with us.
+    let leave = sticky::leave_content(&Slot::room_call(), "earlier");
+    let leave = sticky_event("$late-leave", "@them:example.com", started + 5_000, leave);
+    handle.sticky_events(vec![leave]);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
+fn does_not_ring_when_someone_joins_and_leaves_before_it_could() {
+    let world = World::new();
+    let started = world.now.get();
+    let (handle, call) = start_sticky_ringing(&world);
+    let mut call = pin!(call);
+    let slot = Slot::room_call();
+    let join = sticky::join_content("@them:example.com", "THEIRS", "theirs", &slot, &[], None);
+    let join = sticky_event("$their-join", "@them:example.com", started, join);
+    let leave = sticky::leave_content(&slot, "theirs");
+    let leave = sticky_event("$their-leave", "@them:example.com", started + 500, leave);
+    // Both at once, the way a sync that was slow to come may bring them.
+    before_joining(&world, &handle, &mut call, vec![join, leave]);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
+fn rings_beside_a_membership_of_its_own_device_that_did_not_end() {
+    // The leave of an earlier call of this very device got lost: that
+    // membership is no one else in the call.
+    let world = World::new();
+    let (handle, call) = start_sticky_ringing(&world);
+    let mut call = pin!(call);
+    let (join, _) = earlier_call(ME, "MYDEVICE", world.now.get());
+    before_joining(&world, &handle, &mut call, vec![join]);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+#[test]
+fn rings_when_the_room_state_leave_of_an_earlier_call_comes_late() {
+    let world = World::new();
+    let config = Config {
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let (handle, _events, call) = call::start(
+        &world,
+        &world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    );
+    let mut call = pin!(call);
+    let started = world.now.get();
+    let them = other("@them:example.com", "THEIRS", started - 7 * 60 * 1000);
+    handle.room_state(world.room_state(std::slice::from_ref(&them)));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(std::slice::from_ref(&them)));
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+
+    let left = MemberEvent {
+        event_id: "$them-left".to_owned(),
+        sender: "@them:example.com".to_owned(),
+        origin_server_ts: started - 6 * 60 * 1000,
+        content: json!({}),
+    };
+    handle.room_state(world.room_state(&[left]));
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
+
 fn start_sticky(
     world: &World,
     keys: Option<keys::Config>,

@@ -410,6 +410,42 @@ impl Roster {
         self.map.next_expiry()
     }
 
+    /// The sticky key of a membership event, while it is what counts.
+    pub fn sticky_key_of(&self, event_id: &str) -> Option<&str> {
+        let mut events = self.map.entries.values();
+        events
+            .find(|event| event.event_id == event_id)?
+            .sticky_key()
+    }
+
+    /// When the event `event_id` of `sender` stopped counting: when the
+    /// event that took its place under the same sticky key was sent, such as
+    /// a leave. `None` while it still counts, or when nothing does any more.
+    pub fn replaced_at(&self, sender: &str, sticky_key: &str, event_id: &str) -> Option<u64> {
+        let key = (sender.to_owned(), sticky_key.to_owned());
+        let current = self.map.entries.get(&key)?;
+        (current.event_id != event_id).then_some(current.origin_server_ts)
+    }
+
+    /// Whether someone left `slot` at `since_ms` or after, going by the
+    /// leaves that count at `now_ms`: then they were in it at that moment,
+    /// whether we saw them join or not. The leave of `own_key`, our own
+    /// membership, says nothing of others. A leave that names no slot may
+    /// be of any.
+    pub fn left_since(&self, slot: &Slot, own_key: &str, since_ms: u64, now_ms: u64) -> bool {
+        self.map.events(now_ms).any(|event| {
+            let content = &event.content;
+            let leave =
+                content["member"]["membership"] == "leave" || content.get("member").is_none();
+            leave
+                && event.origin_server_ts >= since_ms
+                && event.sticky_key() != Some(own_key)
+                && content["slot_id"]
+                    .as_str()
+                    .is_none_or(|slot_id| slot.matches_slot_id(slot_id))
+        })
+    }
+
     /// Whether `event` is likely no longer what counts of its sender:
     /// there is a later membership event of theirs here, such as a leave,
     /// which this crate sends in the clear, or a join sent again for us
