@@ -46,7 +46,12 @@ What is there:
   with a `notification_type`, which is what Element X rings for. For
   clients that ring themselves, `notification::Received` reads both that
   name and MSC4075's newer `m.rtc.invite`, in either shape, including an
-  invite taken back, and `notification::declined_event_id` reads a decline;
+  invite taken back, as well as `m.rtc.notification`, the name ruma sends
+  it under. `Invite::slot_allows` says whether the room's slot leaves an
+  invite to act on (a room without a slot event stops only an
+  `m.rtc.invite`, since Element X rings without one), `Invite::decline`
+  makes the sticky decline under the name that goes with the invite, and
+  `notification::declined_event_id` reads a decline;
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
   or from the standalone token service that came before. Such a service
   sees our OpenID token, which proves who we are to whoever holds it, so it

@@ -350,7 +350,7 @@ pub fn leave_content(slot: &Slot, member_id: &str) -> Value {
 }
 
 /// Readers go by either name of the key, so give both.
-fn set_sticky_key(content: &mut Value, key: &str) {
+pub(crate) fn set_sticky_key(content: &mut Value, key: &str) {
     content["sticky_key"] = key.into();
     content["msc4354_sticky_key"] = key.into();
 }
