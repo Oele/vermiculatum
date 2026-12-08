@@ -11,20 +11,34 @@
 //! Our key is replaced whenever a member leaves, so that it cannot read what
 //! comes after, and when a member joins, so that it cannot read what came
 //! before — except when the key is so new that it is not worth it.
+//!
+//! Keys travel under two names. MSC4143 calls the message
+//! [`STABLE_EVENT_TYPE`]; deployed clients send and read [`EVENT_TYPE`],
+//! with a few more fields. Both are read. A member gets its key under the
+//! name that goes with the name of its membership, as in matrix-js-sdk
+//! since 45.3: the stable one if it is an `m.rtc.member` event, and
+//! otherwise the older one, which is all that clients with memberships
+//! under the older names read.
 
 use std::collections::VecDeque;
 
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::general_purpose::{
+    GeneralPurpose, GeneralPurposeConfig, STANDARD, STANDARD_NO_PAD,
+};
 use serde_json::{Value, json};
 
 use crate::client::Device;
-use crate::{Member, Slot};
+use crate::{Member, Slot, sticky};
 
-/// The type of the to-device message that carries a key.
+/// The type of the to-device message that carries a key, as deployed
+/// clients send it.
 pub const EVENT_TYPE: &str = "io.element.call.encryption_keys";
+
+/// The type of the to-device message that carries a key, as MSC4143 has it.
+pub const STABLE_EVENT_TYPE: &str = "m.rtc.encryption_key";
 
 /// The length of the keys we make, which is what LiveKit asks for.
 pub const KEY_LENGTH: usize = 32;
@@ -104,12 +118,35 @@ impl std::fmt::Debug for MediaKey {
     }
 }
 
-/// A key message to send.
+/// Our key, to send to the devices of other members.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendKey {
+    /// The messages that carry it, one per name, each to the devices that
+    /// read it under that name.
+    pub messages: Vec<KeyMessage>,
+}
+
+impl SendKey {
+    /// Every device the key goes to, each once.
+    pub fn recipients(&self) -> Vec<Device> {
+        let mut recipients: Vec<Device> = Vec::new();
+        for device in self.messages.iter().flat_map(|m| &m.recipients) {
+            if !recipients.contains(device) {
+                recipients.push(device.clone());
+            }
+        }
+        recipients
+    }
+}
+
+/// A to-device message that carries our key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyMessage {
+    /// Its type: [`EVENT_TYPE`] or [`STABLE_EVENT_TYPE`].
+    pub event_type: &'static str,
     /// The devices to send it to, each encrypted with Olm.
     pub recipients: Vec<Device>,
-    /// The content of the message, of type [`EVENT_TYPE`].
+    /// Its content.
     pub content: Value,
 }
 
@@ -126,11 +163,14 @@ pub enum Poll {
 }
 
 /// A member's device and the membership it has now: a device that leaves and
-/// comes back is a different recipient.
+/// comes back is a different recipient, and so is one whose membership
+/// changes names, since it reads keys under the other name now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Recipient {
     device: Device,
     created_ts: u64,
+    /// Whether it reads keys as [`STABLE_EVENT_TYPE`].
+    stable: bool,
 }
 
 struct Outbound {
@@ -234,7 +274,7 @@ impl KeyManager {
         self.deliver();
     }
 
-    /// Takes in the content of a key message.
+    /// Takes in the content of a key message of type [`EVENT_TYPE`].
     ///
     /// Only pass messages that arrived encrypted with Olm. `sender` is the
     /// user it came from, and `sender_device` the device if the client knows
@@ -264,7 +304,42 @@ impl KeyManager {
             Some(_) => return,
             None => crate::livekit::legacy_participant_identity(sender, device_id),
         };
+        self.take(sender, device_id, member_id, index, key);
+    }
 
+    /// Takes in the content of a key message of type [`STABLE_EVENT_TYPE`].
+    ///
+    /// Only pass messages that arrived encrypted with Olm. `sender` is the
+    /// user it came from, and `sender_device` the device it was encrypted
+    /// by, if the client knows. MSC4143 has the message say only which
+    /// membership it is of, so without `sender_device` it is taken only
+    /// when it claims a device as the older kind does, which matrix-js-sdk
+    /// still has it do.
+    pub fn receive_stable(&mut self, sender: &str, sender_device: Option<&str>, content: &Value) {
+        if content["room_id"].as_str() != Some(&self.room_id) {
+            return;
+        }
+        let Some((index, key)) = parse_media_key(&content["media_key"]) else {
+            return;
+        };
+        let Some(member_id) = content["member_id"].as_str() else {
+            return;
+        };
+        let claimed = match &content["member"]["claimed_device_id"] {
+            Value::Null => None,
+            Value::String(device) => Some(device.as_str()),
+            _ => return,
+        };
+        let device_id = match (sender_device, claimed) {
+            (Some(device), Some(claimed)) if device != claimed => return,
+            (Some(device), _) | (None, Some(device)) => device,
+            (None, None) => return,
+        };
+        self.take(sender, device_id, member_id.to_owned(), index, key);
+    }
+
+    /// Keeps a key that came in, and hands it over once its member is known.
+    fn take(&mut self, sender: &str, device_id: &str, member_id: String, index: u8, key: Vec<u8>) {
         // A newer key under the same index takes the place of the older.
         self.received.retain(|key| {
             !(key.user_id == sender
@@ -346,6 +421,7 @@ impl KeyManager {
                     device_id: member.device_id().to_owned(),
                 },
                 created_ts: member.created_ts,
+                stable: member.event_type == sticky::STABLE_EVENT_TYPE,
             })
             .collect();
         let outbound = self.outbound.as_ref().expect("there is a key");
@@ -387,6 +463,31 @@ impl KeyManager {
                 newcomers
             };
 
+        let (stable, older): (Vec<_>, Vec<_>) = recipients.iter().partition(|r| r.stable);
+        let devices = |recipients: Vec<&Recipient>| -> Vec<Device> {
+            recipients.into_iter().map(|r| r.device.clone()).collect()
+        };
+        let mut messages = Vec::new();
+        if !older.is_empty() {
+            messages.push(KeyMessage {
+                event_type: EVENT_TYPE,
+                recipients: devices(older),
+                content: self.content(now_ms),
+            });
+        }
+        if !stable.is_empty() {
+            messages.push(KeyMessage {
+                event_type: STABLE_EVENT_TYPE,
+                recipients: devices(stable),
+                content: self.stable_content(),
+            });
+        }
+        self.sending = Some(recipients);
+        Poll::Send(SendKey { messages })
+    }
+
+    /// The content of a message of type [`EVENT_TYPE`] with our key.
+    fn content(&self, now_ms: u64) -> Value {
         let outbound = self.outbound.as_ref().expect("there is a key");
         let media_key = json!({ "index": outbound.index, "key": STANDARD.encode(&outbound.key) });
         let mut content = json!({
@@ -405,12 +506,20 @@ impl KeyManager {
             });
             content["sent_ts"] = now_ms.into();
         }
-        let send = SendKey {
-            recipients: recipients.iter().map(|r| r.device.clone()).collect(),
-            content,
-        };
-        self.sending = Some(recipients);
-        Poll::Send(send)
+        content
+    }
+
+    /// The content of a message of type [`STABLE_EVENT_TYPE`] with our key.
+    fn stable_content(&self) -> Value {
+        let outbound = self.outbound.as_ref().expect("there is a key");
+        json!({
+            "room_id": self.room_id,
+            "member_id": self.own_member_id,
+            "media_key": { "index": outbound.index, "key": STANDARD_NO_PAD.encode(&outbound.key) },
+            // Not in MSC4143, but matrix-js-sdk takes no key without: inside
+            // Element Call it cannot see what device a message came from.
+            "member": { "claimed_device_id": self.own.device_id },
+        })
     }
 
     /// Reports how sending the key message [`poll`](Self::poll) asked for
@@ -520,11 +629,58 @@ mod tests {
             .into()
     }
 
+    /// A member whose membership is a sticky `m.rtc.member` event, going by
+    /// `member_id`.
+    fn sticky_member(user: &str, device: &str, created_ts: u64, member_id: &str) -> Member {
+        Member {
+            format: crate::Format::Sticky,
+            event_type: sticky::STABLE_EVENT_TYPE,
+            member_id: member_id.to_owned(),
+            ..member(user, device, created_ts)
+        }
+    }
+
+    /// The same under the name MSC4143 gave the event before it was stable.
+    fn unstable_sticky_member(
+        user: &str,
+        device: &str,
+        created_ts: u64,
+        member_id: &str,
+    ) -> Member {
+        Member {
+            event_type: sticky::EVENT_TYPE,
+            ..sticky_member(user, device, created_ts, member_id)
+        }
+    }
+
     fn device(user: &str, device: &str) -> Device {
         Device {
             user_id: user.to_owned(),
             device_id: device.to_owned(),
         }
+    }
+
+    /// The message of a send under the name deployed clients use.
+    fn legacy(send: &SendKey) -> &KeyMessage {
+        let mut found = send.messages.iter().filter(|m| m.event_type == EVENT_TYPE);
+        let (Some(message), None) = (found.next(), found.next()) else {
+            panic!("expected one message of type {EVENT_TYPE}, got {send:?}");
+        };
+        message
+    }
+
+    /// The message of a send under the name MSC4143 gives it, if any.
+    fn stable(send: &SendKey) -> Option<&KeyMessage> {
+        let mut found = send
+            .messages
+            .iter()
+            .filter(|m| m.event_type == STABLE_EVENT_TYPE);
+        let message = found.next();
+        assert!(
+            found.next().is_none(),
+            "expected one stable message at most, got {send:?}"
+        );
+        message
     }
 
     fn manager() -> KeyManager {
@@ -579,10 +735,10 @@ mod tests {
 
         manager.set_memberships(&[member("@a:x", "A", 1), member("@me:x", "ME", 1)]);
         let message = send(&mut manager, 100);
-        assert_eq!(message.recipients, [device("@a:x", "A")]);
+        assert_eq!(message.recipients(), [device("@a:x", "A")]);
         let encoded = STANDARD.encode(&first.key);
         assert_eq!(
-            message.content,
+            legacy(&message).content,
             json!({
                 "room_id": "!room:x",
                 "member_id": "@me:x:ME",
@@ -593,13 +749,15 @@ mod tests {
                 "sent_ts": 100,
             })
         );
+        // A member in the room state reads only the older kind.
+        assert_eq!(stable(&message), None);
         assert_eq!(manager.poll(100), Poll::Wait(None));
         manager.sent(150, Some(&[]));
         assert_eq!(manager.poll(150), Poll::Wait(None));
 
         // Only the newcomer gets it.
         manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
-        assert_eq!(send(&mut manager, 200).recipients, [device("@b:x", "B")]);
+        assert_eq!(send(&mut manager, 200).recipients(), [device("@b:x", "B")]);
     }
 
     #[test]
@@ -612,8 +770,8 @@ mod tests {
 
         manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
         let message = send(&mut manager, 20_000);
-        assert_eq!(message.recipients.len(), 2);
-        assert_eq!(message.content["media_key"]["index"], 1);
+        assert_eq!(message.recipients().len(), 2);
+        assert_eq!(legacy(&message).content["media_key"]["index"], 1);
         // The new key is used a little after it was sent.
         manager.sent(20_100, Some(&[]));
         assert_eq!(manager.poll(20_100), Poll::Wait(Some(21_100)));
@@ -633,8 +791,8 @@ mod tests {
 
         manager.set_memberships(&[member("@a:x", "A", 1)]);
         let message = send(&mut manager, 100);
-        assert_eq!(message.recipients, [device("@a:x", "A")]);
-        assert_eq!(message.content["media_key"]["index"], 1);
+        assert_eq!(message.recipients(), [device("@a:x", "A")]);
+        assert_eq!(legacy(&message).content["media_key"]["index"], 1);
 
         // With the last one gone there is nobody to send the next key to.
         manager.sent(100, Some(&[]));
@@ -653,7 +811,7 @@ mod tests {
 
         manager.set_memberships(&[member("@a:x", "A", 50)]);
         let message = send(&mut manager, 100);
-        assert_eq!(message.content["media_key"]["index"], 1);
+        assert_eq!(legacy(&message).content["media_key"]["index"], 1);
     }
 
     #[test]
@@ -664,7 +822,10 @@ mod tests {
         send(&mut manager, 0);
         manager.sent(10, None);
         assert_eq!(manager.poll(10), Poll::Wait(Some(3_010)));
-        assert_eq!(send(&mut manager, 3_010).recipients, [device("@a:x", "A")]);
+        assert_eq!(
+            send(&mut manager, 3_010).recipients(),
+            [device("@a:x", "A")]
+        );
     }
 
     #[test]
@@ -672,10 +833,13 @@ mod tests {
         let mut manager = manager();
         own_key(&mut manager, 0);
         manager.set_memberships(&[member("@a:x", "A", 1), member("@b:x", "B", 2)]);
-        assert_eq!(send(&mut manager, 0).recipients.len(), 2);
+        assert_eq!(send(&mut manager, 0).recipients().len(), 2);
         manager.sent(10, Some(&[device("@b:x", "B")]));
         assert_eq!(manager.poll(10), Poll::Wait(Some(3_010)));
-        assert_eq!(send(&mut manager, 3_010).recipients, [device("@b:x", "B")]);
+        assert_eq!(
+            send(&mut manager, 3_010).recipients(),
+            [device("@b:x", "B")]
+        );
         // Ever more patiently.
         manager.sent(3_020, Some(&[device("@b:x", "B")]));
         assert_eq!(manager.poll(3_020), Poll::Wait(Some(9_020)));
@@ -691,7 +855,10 @@ mod tests {
 
         // B leaves, the new key does not get through to A, and A leaves.
         manager.set_memberships(&[member("@a:x", "A", 1)]);
-        assert_eq!(send(&mut manager, 100).content["media_key"]["index"], 1);
+        assert_eq!(
+            legacy(&send(&mut manager, 100)).content["media_key"]["index"],
+            1
+        );
         manager.sent(110, None);
         manager.set_memberships(&[]);
         assert_eq!(own_key(&mut manager, 1_110).index, 1);
@@ -711,8 +878,8 @@ mod tests {
         assert_eq!(manager.poll(100), Poll::Wait(None));
         manager.set_joined(true);
         let message = send(&mut manager, 200);
-        assert_eq!(message.recipients, [device("@a:x", "A")]);
-        assert_eq!(message.content["media_key"]["index"], 1);
+        assert_eq!(message.recipients(), [device("@a:x", "A")]);
+        assert_eq!(legacy(&message).content["media_key"]["index"], 1);
     }
 
     #[test]
@@ -786,7 +953,7 @@ mod tests {
         });
         own_key(&mut manager, 0);
         manager.set_memberships(&[member("@a:x", "A", 1)]);
-        let content = send(&mut manager, 100).content;
+        let content = legacy(&send(&mut manager, 100)).content.clone();
         let mut fields: Vec<_> = content.as_object().unwrap().keys().collect();
         fields.sort();
         assert_eq!(
@@ -807,7 +974,7 @@ mod tests {
         // The other came after the grace of the first key: a second one.
         manager.set_memberships(&[member("@a:x", "A", 1)]);
         assert_eq!(
-            send(&mut manager, 2 * hour).content["media_key"]["index"],
+            legacy(&send(&mut manager, 2 * hour)).content["media_key"]["index"],
             1
         );
         manager.sent(2 * hour, Some(&[]));
@@ -816,13 +983,188 @@ mod tests {
 
         // An hour on it is replaced, though nobody came or went.
         let message = send(&mut manager, 3 * hour);
-        assert_eq!(message.recipients, [device("@a:x", "A")]);
-        assert_eq!(message.content["media_key"]["index"], 2);
+        assert_eq!(message.recipients(), [device("@a:x", "A")]);
+        assert_eq!(legacy(&message).content["media_key"]["index"], 2);
         manager.sent(3 * hour, Some(&[]));
         assert_eq!(manager.poll(3 * hour), Poll::Wait(Some(3 * hour + 1_000)));
         let third = own_key(&mut manager, 3 * hour + 1_000);
         assert_eq!((first.index, second.index, third.index), (0, 1, 2));
         assert_ne!(second.key, third.key);
         assert_eq!(manager.poll(3 * hour + 1_000), Poll::Wait(Some(4 * hour)));
+    }
+
+    #[test]
+    fn each_member_gets_the_key_under_the_name_of_its_membership() {
+        let mut manager = manager();
+        let first = own_key(&mut manager, 0);
+        manager.set_memberships(&[
+            member("@a:x", "A", 1),
+            sticky_member("@b:x", "B", 2, "mb"),
+            unstable_sticky_member("@c:x", "C", 3, "mc"),
+        ]);
+        let message = send(&mut manager, 100);
+        assert_eq!(
+            message.recipients(),
+            [
+                device("@a:x", "A"),
+                device("@c:x", "C"),
+                device("@b:x", "B")
+            ]
+        );
+        assert_eq!(
+            legacy(&message).recipients,
+            [device("@a:x", "A"), device("@c:x", "C")]
+        );
+        let stable = stable(&message).expect("a stable message");
+        assert_eq!(stable.recipients, [device("@b:x", "B")]);
+        // MSC4143's fields, unpadded base64, and the device matrix-js-sdk
+        // asks for.
+        assert_eq!(
+            stable.content,
+            json!({
+                "room_id": "!room:x",
+                "member_id": "@me:x:ME",
+                "media_key": { "index": 0, "key": STANDARD_NO_PAD.encode(&first.key) },
+                "member": { "claimed_device_id": "ME" },
+            })
+        );
+        assert!(
+            !stable.content["media_key"]["key"]
+                .as_str()
+                .unwrap()
+                .ends_with('=')
+        );
+    }
+
+    #[test]
+    fn a_member_that_takes_the_stable_name_gets_the_key_under_it() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[unstable_sticky_member("@a:x", "A", 1, "ma")]);
+        assert_eq!(stable(&send(&mut manager, 0)), None);
+        manager.sent(0, Some(&[]));
+
+        manager.set_memberships(&[sticky_member("@a:x", "A", 1, "ma")]);
+        let message = send(&mut manager, 100);
+        assert_eq!(message.messages.len(), 1);
+        let stable = stable(&message).expect("a stable message");
+        assert_eq!(stable.recipients, [device("@a:x", "A")]);
+    }
+
+    #[test]
+    fn a_key_goes_around_under_either_name() {
+        let mut ours = manager();
+        let own = own_key(&mut ours, 0);
+        ours.set_memberships(&[
+            unstable_sticky_member("@a:x", "A", 1, "ma"),
+            sticky_member("@b:x", "B", 1, "mb"),
+        ]);
+        let message = send(&mut ours, 100);
+
+        let theirs = |receive: &dyn Fn(&mut KeyManager)| {
+            let mut theirs = KeyManager::new(
+                Config::default(),
+                "!room:x",
+                crate::Slot::room_call(),
+                device("@a:x", "A"),
+                "ma".to_owned(),
+                vec![],
+            );
+            theirs.set_memberships(&[sticky_member("@me:x", "ME", 1, "@me:x:ME")]);
+            receive(&mut theirs);
+            match theirs.poll(100) {
+                Poll::Key(key) => key,
+                other => panic!("expected our key, got {other:?}"),
+            }
+        };
+        let legacy_content = &legacy(&message).content;
+        let stable_content = &stable(&message).expect("a stable message").content;
+        let by_legacy = theirs(&|t| t.receive("@me:x", Some("ME"), legacy_content));
+        let by_stable = theirs(&|t| t.receive_stable("@me:x", Some("ME"), stable_content));
+        for key in [by_legacy, by_stable] {
+            assert_eq!(
+                (key.user_id.as_str(), key.device_id.as_str(), key.own),
+                ("@me:x", "ME", false)
+            );
+            assert_eq!((key.index, &key.key), (own.index, &own.key));
+        }
+    }
+
+    #[test]
+    fn takes_keys_under_the_stable_name() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        // As MSC4143 has it: no device, and the key without padding.
+        let content = json!({
+            "room_id": "!room:x",
+            "member_id": "mb",
+            "media_key": { "index": 3, "key": "AQIDBA" },
+        });
+        manager.receive_stable("@b:x", Some("B"), &content);
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+
+        manager.set_memberships(&[sticky_member("@b:x", "B", 1, "mb")]);
+        let Poll::Key(key) = manager.poll(0) else {
+            panic!("expected the key");
+        };
+        assert_eq!(
+            (key.user_id.as_str(), key.device_id.as_str()),
+            ("@b:x", "B")
+        );
+        assert_eq!(
+            (key.index, key.key.as_slice(), key.own),
+            (3, &[1, 2, 3, 4][..], false)
+        );
+    }
+
+    #[test]
+    fn ignores_stable_keys_that_do_not_add_up() {
+        let mut manager = manager();
+        own_key(&mut manager, 0);
+        manager.set_memberships(&[sticky_member("@b:x", "B", 1, "mb")]);
+        send(&mut manager, 0);
+        let good = json!({
+            "room_id": "!room:x",
+            "member_id": "mb",
+            "media_key": { "index": 0, "key": "AQID" },
+            "member": { "claimed_device_id": "B" },
+        });
+        let with = |pointer: &str, value: Value| {
+            let mut content = good.clone();
+            *content.pointer_mut(pointer).unwrap() = value;
+            content
+        };
+        let without = |field: &str| {
+            let mut content = good.clone();
+            content.as_object_mut().unwrap().remove(field);
+            content
+        };
+
+        manager.receive_stable("@b:x", Some("B"), &with("/room_id", json!("!other:x")));
+        manager.receive_stable("@b:x", Some("B"), &with("/media_key/index", json!(256)));
+        manager.receive_stable("@b:x", Some("B"), &with("/media_key/key", json!("")));
+        manager.receive_stable("@b:x", Some("B"), &with("/member_id", json!(5)));
+        manager.receive_stable(
+            "@b:x",
+            Some("B"),
+            &with("/member/claimed_device_id", json!(5)),
+        );
+        manager.receive_stable("@b:x", Some("B"), &without("member_id"));
+        // The older name of the key is not read here.
+        let mut renamed = without("media_key");
+        renamed["keys"] = good["media_key"].clone();
+        manager.receive_stable("@b:x", Some("B"), &renamed);
+        // Encrypted by another device than the one it claims to be from.
+        manager.receive_stable("@b:x", Some("C"), &good);
+        // No device to go by at all.
+        manager.receive_stable("@b:x", None, &without("member"));
+        // Of a membership that is not the sender's.
+        manager.receive_stable("@b:x", Some("B"), &with("/member_id", json!("other")));
+        manager.receive_stable("@c:x", None, &good);
+        assert_eq!(manager.poll(0), Poll::Wait(None));
+
+        // The device it claims will do when the client cannot tell.
+        manager.receive_stable("@b:x", None, &good);
+        assert!(matches!(manager.poll(0), Poll::Key(_)));
     }
 }

@@ -128,6 +128,9 @@ enum Input {
     Redacted(String),
     Slot(Option<Value>),
     KeyMessage {
+        /// Whether it is of type [`keys::STABLE_EVENT_TYPE`] rather than
+        /// [`keys::EVENT_TYPE`].
+        stable: bool,
         sender: String,
         sender_device: Option<String>,
         content: Value,
@@ -205,6 +208,20 @@ impl Handle {
     /// which one it was encrypted by.
     pub fn key_message(&self, sender: &str, sender_device: Option<&str>, content: Value) {
         self.send(Input::KeyMessage {
+            stable: false,
+            sender: sender.to_owned(),
+            sender_device: sender_device.map(ToOwned::to_owned),
+            content,
+        });
+    }
+
+    /// Hands the call the content of a to-device message of type
+    /// [`keys::STABLE_EVENT_TYPE`], as [`key_message`](Self::key_message)
+    /// does for the older type. Pass `sender_device` whenever the client
+    /// knows it: by MSC4143 the message does not say.
+    pub fn stable_key_message(&self, sender: &str, sender_device: Option<&str>, content: Value) {
+        self.send(Input::KeyMessage {
+            stable: true,
             sender: sender.to_owned(),
             sender_device: sender_device.map(ToOwned::to_owned),
             content,
@@ -419,6 +436,7 @@ impl Other {
 struct Own {
     device: Device,
     member_id: String,
+    sticky_event_type: sticky::EventType,
 }
 
 impl Own {
@@ -427,6 +445,7 @@ impl Own {
     fn sent(&self, (event_id, content): (String, Value), now_ms: u64) -> StickyEvent {
         StickyEvent {
             event_id,
+            event_type: self.sticky_event_type,
             sender: self.device.user_id.clone(),
             origin_server_ts: now_ms,
             sticky_duration_ms: sticky::MAX_STICKY_MS,
@@ -516,6 +535,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         let own = Own {
             device: own,
             member_id,
+            sticky_event_type: self.sticky_event_type,
         };
         self.drive(upkeep, keys, announcement, &own, inputs).await
     }
@@ -592,7 +612,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 keys.set_joined(upkeep.is_joined());
                 let send = self.poll_keys(keys, now_ms, &mut wake_by);
                 if let Some(send) = send {
-                    debug!(recipients = ?send.recipients, "sending our media key");
+                    debug!(recipients = ?send.recipients(), "sending our media key");
                     key_request.set(self.send_key(send).fuse());
                 }
             }
@@ -671,14 +691,17 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 }
             }
             Some(Input::KeyMessage {
+                stable,
                 sender,
                 sender_device,
                 content,
-            }) => {
-                if let Some(keys) = keys {
-                    keys.receive(&sender, sender_device.as_deref(), &content);
+            }) => match keys {
+                Some(keys) if stable => {
+                    keys.receive_stable(&sender, sender_device.as_deref(), &content);
                 }
-            }
+                Some(keys) => keys.receive(&sender, sender_device.as_deref(), &content),
+                None => {}
+            },
             Some(Input::Leave) | None => upkeep.leave(),
         }
     }
@@ -909,24 +932,38 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         }
     }
 
-    /// Sends a key message. Returns the devices it did not reach, or `None`
-    /// if it reached nobody because the sending itself failed.
-    async fn send_key(&self, message: keys::SendKey) -> Option<Vec<Device>> {
-        let outcome = self
-            .client
-            .send_encrypted_to_device(keys::EVENT_TYPE, &message.recipients, message.content)
-            .await;
-        match outcome {
-            Ok(undelivered) => {
-                if !undelivered.is_empty() {
-                    warn!(?undelivered, "our media key did not reach every device");
+    /// Sends our key. Returns the devices it did not reach, or `None` if it
+    /// reached nobody because the sending itself failed. A device that one
+    /// of its messages did not reach counts as not reached, since that may
+    /// be the one it reads.
+    async fn send_key(&self, send: keys::SendKey) -> Option<Vec<Device>> {
+        let mut undelivered: Vec<Device> = Vec::new();
+        let mut any_sent = false;
+        for message in send.messages {
+            let outcome = self
+                .client
+                .send_encrypted_to_device(message.event_type, &message.recipients, message.content)
+                .await;
+            let missed = match outcome {
+                Ok(missed) => {
+                    any_sent = true;
+                    missed
                 }
-                Some(undelivered)
-            }
-            Err(error) => {
-                warn!(%error, "could not send our media key");
-                None
+                Err(error) => {
+                    let event_type = message.event_type;
+                    warn!(%error, event_type, "could not send our media key");
+                    message.recipients
+                }
+            };
+            for device in missed {
+                if !undelivered.contains(&device) {
+                    undelivered.push(device);
+                }
             }
         }
+        if any_sent && !undelivered.is_empty() {
+            warn!(?undelivered, "our media key did not reach every device");
+        }
+        any_sent.then_some(undelivered)
     }
 }

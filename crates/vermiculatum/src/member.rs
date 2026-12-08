@@ -36,6 +36,10 @@ pub struct Member {
     pub transports: Vec<Transport>,
     /// The format of the membership event.
     pub format: Format,
+    /// The type of the membership event, which tells which names the member
+    /// goes by: one with an `m.rtc.member` event reads its media keys as
+    /// [`crate::keys::STABLE_EVENT_TYPE`].
+    pub event_type: &'static str,
 }
 
 impl Member {
@@ -52,6 +56,7 @@ impl Member {
             expires_ts: event.sticky_until,
             transports: content.transports.published.clone(),
             format: Format::Sticky,
+            event_type: event.event_type.as_str(),
         }
     }
 
@@ -89,6 +94,7 @@ impl From<Membership> for Member {
             created_ts: membership.created_ts,
             transports: membership.content.foci_preferred,
             format: Format::RoomState,
+            event_type: crate::room_state::EVENT_TYPE,
         }
     }
 }

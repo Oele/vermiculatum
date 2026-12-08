@@ -447,9 +447,7 @@ impl SyncStickyEvent {
 
     /// The event for the call, if it is a membership that is sticky still.
     fn into_sticky(self, now_ms: u64) -> Option<StickyEvent> {
-        if self.kind != sticky::EVENT_TYPE && self.kind != sticky::STABLE_EVENT_TYPE {
-            return None;
-        }
+        let event_type = sticky::EventType::of(&self.kind)?;
         let sticky_until = self.sticky_until(now_ms)?;
         let started = self.origin_server_ts.min(now_ms);
         // An event that matrix-rust-sdk decrypted comes without what was
@@ -461,6 +459,7 @@ impl SyncStickyEvent {
         };
         (sticky_until > now_ms).then_some(StickyEvent {
             event_id: self.event_id,
+            event_type,
             sender: self.sender,
             origin_server_ts: self.origin_server_ts,
             sticky_duration_ms: duration_ms,
@@ -779,6 +778,43 @@ impl SyncEvent for SyncKeyEvent {
     type IsPrefix = False;
 }
 
+/// A key message under the name MSC4143 gives it.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct StableKeyEvent(SyncKeyEvent);
+
+impl SyncEvent for StableKeyEvent {
+    const KIND: HandlerKind = HandlerKind::ToDevice;
+    const TYPE: Option<&'static str> = Some(keys::STABLE_EVENT_TYPE);
+    type IsPrefix = False;
+}
+
+/// Hands a call a key message if it came encrypted by a device whose keys
+/// are taken. Without encryption the message came in the clear, and is not
+/// to be trusted with anything.
+fn take_key(
+    handle: &Handle,
+    accept_from: KeyTrust,
+    event: SyncKeyEvent,
+    encryption_info: Option<EncryptionInfo>,
+    stable: bool,
+) {
+    let Some(info) = encryption_info else {
+        return;
+    };
+    if !accept_from.takes(&info.verification_state) {
+        let state = &info.verification_state;
+        warn!(sender = %event.sender, ?state, "not taking a media key");
+        return;
+    }
+    let device = info.sender_device.as_ref().map(|device| device.as_str());
+    if stable {
+        handle.stable_key_message(&event.sender, device, event.content);
+    } else {
+        handle.key_message(&event.sender, device, event.content);
+    }
+}
+
 /// How to be in a call in a room when nothing else is asked for: with media
 /// keys if the room is encrypted, and everything else as usual. A starting
 /// point for a configuration of one's own.
@@ -945,17 +981,14 @@ fn watch(
     let key_handler = client.add_event_handler({
         let handle = handle.clone();
         move |event: SyncKeyEvent, encryption_info: Option<EncryptionInfo>| {
-            // Without this the message came in the clear, and is not to be
-            // trusted with anything.
-            if let Some(info) = encryption_info {
-                if !accept_from.takes(&info.verification_state) {
-                    let state = &info.verification_state;
-                    warn!(sender = %event.sender, ?state, "not taking a media key");
-                    return ready(());
-                }
-                let device = info.sender_device.as_ref().map(|device| device.as_str());
-                handle.key_message(&event.sender, device, event.content);
-            }
+            take_key(&handle, accept_from, event, encryption_info, false);
+            ready(())
+        }
+    });
+    let stable_key_handler = client.add_event_handler({
+        let handle = handle.clone();
+        move |event: StableKeyEvent, encryption_info: Option<EncryptionInfo>| {
+            take_key(&handle, accept_from, event.0, encryption_info, true);
             ready(())
         }
     });
@@ -1011,6 +1044,7 @@ fn watch(
         member_handler,
         room_member_handler,
         key_handler,
+        stable_key_handler,
         unstable_sticky_handler,
         stable_sticky_handler,
         undecrypted_handler,

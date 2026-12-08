@@ -59,6 +59,8 @@ struct World {
     delayed_leave: RefCell<Option<DelayedLeave>>,
     scheduled: Cell<u32>,
     key_messages: RefCell<Vec<(Vec<Device>, Value)>>,
+    /// The key messages under the name MSC4143 gives them.
+    stable_key_messages: RefCell<Vec<(Vec<Device>, Value)>>,
     room_events: RefCell<Vec<(String, Value)>>,
     /// Whether the homeserver has sticky events.
     sticky_events: Cell<bool>,
@@ -78,6 +80,7 @@ impl World {
             delayed_leave: RefCell::default(),
             scheduled: Cell::new(0),
             key_messages: RefCell::default(),
+            stable_key_messages: RefCell::default(),
             room_events: RefCell::default(),
             sticky_events: Cell::new(true),
             expected_sticky_type: "org.matrix.msc4143.rtc.member",
@@ -106,6 +109,8 @@ impl World {
         let event_id = format!("$sticky{}", sticky.len());
         sticky.push(StickyEvent {
             event_id: event_id.clone(),
+            // Everyone goes by the names we are expected to.
+            event_type: sticky::EventType::of(self.expected_sticky_type).unwrap(),
             sender: sender.to_owned(),
             origin_server_ts: at,
             sticky_duration_ms: sticky::MAX_STICKY_MS,
@@ -328,10 +333,15 @@ impl MatrixClient for &World {
         recipients: &[Device],
         content: Value,
     ) -> impl Future<Output = Result<Vec<Device>, Refused>> {
-        assert_eq!(event_type, "io.element.call.encryption_keys");
+        let key_messages = match event_type {
+            "io.element.call.encryption_keys" => &self.key_messages,
+            "m.rtc.encryption_key" => &self.stable_key_messages,
+            other => panic!("unexpected to-device message of type {other}"),
+        };
         ready(self.request().map(|()| {
-            let mut key_messages = self.key_messages.borrow_mut();
-            key_messages.push((recipients.to_vec(), content));
+            key_messages
+                .borrow_mut()
+                .push((recipients.to_vec(), content));
             Vec::new()
         }))
     }
@@ -615,6 +625,8 @@ fn exchanges_media_keys_with_the_other_members() {
         );
         assert_eq!(content["room_id"], ROOM);
         assert_eq!(content["media_key"]["index"], 1);
+        // A member in the room state reads only the older kind.
+        assert!(world.stable_key_messages.borrow().is_empty());
     }
     assert_eq!(
         media_keys(&drain(&mut events)),
@@ -922,6 +934,7 @@ fn start_sticky_ringing(
 fn sticky_event(event_id: &str, sender: &str, at: u64, content: Value) -> StickyEvent {
     StickyEvent {
         event_id: event_id.to_owned(),
+        event_type: sticky::EventType::Msc4143,
         sender: sender.to_owned(),
         origin_server_ts: at,
         sticky_duration_ms: sticky::MAX_STICKY_MS,
@@ -1408,16 +1421,29 @@ fn sees_members_in_both_formats_and_exchanges_keys_with_them() {
             ("MYDEVICE", Format::Sticky, handle.member_id()),
         ]
     );
-    // Our key went to all three, under the id of our membership.
+    // Our key went to all three, under the id of our membership: under the
+    // older name to the one in room state, and under the stable name to
+    // the two whose membership is an m.rtc.member event.
     let key_messages = world.key_messages.borrow();
-    let mut recipients: Vec<_> = key_messages
-        .iter()
-        .flat_map(|(recipients, _)| recipients.iter().map(|d| d.device_id.as_str()))
-        .collect();
-    recipients.sort_unstable();
-    assert_eq!(recipients, ["A", "B", "C"]);
+    let [(recipients, _)] = &key_messages[..] else {
+        panic!("expected one key message, got {key_messages:?}");
+    };
+    assert_eq!(
+        recipients
+            .iter()
+            .map(|d| (d.user_id.as_str(), d.device_id.as_str()))
+            .collect::<Vec<_>>(),
+        [("@b:example.com", "B")]
+    );
     assert_eq!(key_messages[0].1["member"]["id"], handle.member_id());
     assert_eq!(key_messages[0].1["session"]["call_id"], "");
+    let (recipients, stable) = the_stable_key_message(&world);
+    assert_eq!(recipients, ["A", "C"]);
+    assert_eq!(stable["member_id"], handle.member_id());
+    assert_eq!(
+        stable["media_key"]["index"],
+        key_messages[0].1["media_key"]["index"]
+    );
 
     // A key of the sticky member is matched to it by its member id.
     let own_key = &key_messages[0].1;
@@ -1428,14 +1454,72 @@ fn sees_members_in_both_formats_and_exchanges_keys_with_them() {
     drop(key_messages);
     handle.key_message("@a:example.com", Some("A"), theirs);
     assert!(pass(&world, &mut call, 100).is_none());
-    let events = drain(&mut events);
-    let received: Vec<_> = media_keys(&events).into_iter().filter(|k| !k.own).collect();
+    let drained = drain(&mut events);
+    let received: Vec<_> = media_keys(&drained)
+        .into_iter()
+        .filter(|k| !k.own)
+        .collect();
     assert_eq!(received.len(), 1);
     assert_eq!(
         received[0].livekit_identities,
         [vermiculatum::livekit::participant_identity(
             "@a:example.com",
             "ida"
+        )]
+    );
+
+    // So is one under the stable name.
+    takes_a_stable_key_of_c(&world, &handle, &mut call, &mut events);
+}
+
+/// The one key message under the name MSC4143 gives it: the devices it went
+/// to, sorted, and its content.
+fn the_stable_key_message(world: &World) -> (Vec<String>, Value) {
+    let stable = world.stable_key_messages.borrow();
+    let [(recipients, content)] = &stable[..] else {
+        panic!("expected one stable key message, got {stable:?}");
+    };
+    let mut devices: Vec<_> = recipients.iter().map(|d| d.device_id.clone()).collect();
+    devices.sort_unstable();
+    (devices, content.clone())
+}
+
+/// Hands the call a key of @c:example.com, member `idc`, under the stable
+/// name, which says no device: the one it was encrypted by counts.
+fn takes_a_stable_key_of_c<T>(
+    world: &World,
+    handle: &Handle,
+    call: &mut Pin<&mut impl Future<Output = T>>,
+    events: &mut Events,
+) {
+    let stable = json!({
+        "room_id": ROOM,
+        "member_id": "idc",
+        "media_key": { "index": 4, "key": "c2VjcmV0" },
+    });
+    handle.stable_key_message("@c:example.com", Some("C"), stable);
+    assert!(pass(world, call, 100).is_none());
+    let drained = drain(events);
+    let received: Vec<_> = media_keys(&drained)
+        .into_iter()
+        .filter(|k| !k.own)
+        .collect();
+    let [theirs] = received[..] else {
+        panic!("expected one key, got {received:?}");
+    };
+    assert_eq!(
+        (
+            theirs.device_id.as_str(),
+            theirs.index,
+            theirs.key.as_slice()
+        ),
+        ("C", 4, &b"secret"[..])
+    );
+    assert_eq!(
+        theirs.livekit_identities,
+        [vermiculatum::livekit::participant_identity(
+            "@c:example.com",
+            "idc"
         )]
     );
 }

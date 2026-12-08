@@ -37,10 +37,20 @@ pub enum EventType {
 }
 
 impl EventType {
-    pub(crate) fn as_str(self) -> &'static str {
+    /// The type of the event.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Msc4143 => EVENT_TYPE,
             Self::Stable => STABLE_EVENT_TYPE,
+        }
+    }
+
+    /// Which of the two an event of type `event_type` is, if either.
+    pub fn of(event_type: &str) -> Option<Self> {
+        match event_type {
+            EVENT_TYPE => Some(Self::Msc4143),
+            STABLE_EVENT_TYPE => Some(Self::Stable),
+            _ => None,
         }
     }
 }
@@ -53,6 +63,9 @@ pub const MAX_STICKY_MS: u64 = 60 * 60 * 1000;
 pub struct StickyEvent {
     /// The ID of the event.
     pub event_id: String,
+    /// The name it came under. A member reads media keys by the same
+    /// names it sends its membership by: see [`crate::keys`].
+    pub event_type: EventType,
     /// The user who sent it.
     pub sender: String,
     /// When the sender's homeserver says it was sent, in milliseconds.
@@ -476,6 +489,7 @@ mod tests {
     fn event(id: &str, sender: &str, ts: u64, duration: u64, content: Value) -> StickyEvent {
         StickyEvent {
             event_id: id.to_owned(),
+            event_type: EventType::Msc4143,
             sender: sender.to_owned(),
             origin_server_ts: ts,
             sticky_duration_ms: duration,

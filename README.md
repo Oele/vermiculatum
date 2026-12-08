@@ -31,7 +31,11 @@ What is there:
   leave event (MSC4140) by which the homeserver ends the membership of a
   device that vanished;
 - per-member media keys, sent to the other members' devices in Olm-encrypted
-  to-device messages, and replaced as members come and go;
+  to-device messages, and replaced as members come and go. Both names of
+  the message are read: `io.element.call.encryption_keys`, which deployed
+  clients use, and MSC4143's `m.rtc.encryption_key`. As in matrix-js-sdk
+  45.3, a member whose membership is an `m.rtc.member` event gets the
+  second, and every other member the first;
 - slots (`org.matrix.msc4143.rtc.slot`): sticky memberships do not count
   in a closed slot and a call that sends its own that way leaves it, and a
   slot can be opened and closed. A room without a slot event is treated as
