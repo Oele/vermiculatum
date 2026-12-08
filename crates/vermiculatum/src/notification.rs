@@ -4,14 +4,39 @@
 //! room. Clients of the users it mentions ring, or just notify, for as long
 //! as its lifetime lasts. The [`crate::call`] driver sends it when asked to;
 //! what is here is for that and for clients that want to ring themselves.
+//!
+//! MSC4075 now calls the event an invite, of type [`STABLE_EVENT_TYPE`]: a
+//! sticky event keyed on its slot, which its sender takes back by sending
+//! one with nothing but that key, and which a user turns down with a sticky
+//! event of type [`STABLE_DECLINE_EVENT_TYPE`]. It has no
+//! `notification_type` any more: whether to ring is the receiving client's
+//! choice, such as ringing in a direct chat and notifying in a group. Until
+//! the MSC is accepted, [`EVENT_TYPE`] is its unstable name, so content of
+//! the newer shape may come under it, and newer clients already send it
+//! sticky. [`Received::parse`] reads both names and both shapes. What a call
+//! sends stays an ordinary [`EVENT_TYPE`] event with a `notification_type`,
+//! since that is what Element X rings for.
 
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Slot;
 
-/// The type of the notification event, an ordinary room event.
+/// The type of the notification event, as deployed clients send it: an
+/// ordinary room event from older ones, a sticky one from newer ones.
 pub const EVENT_TYPE: &str = "org.matrix.msc4075.rtc.notification";
+
+/// The type MSC4075 gives the notification, which it calls an invite: a
+/// sticky event whose sticky key is its slot. Read, but not sent.
+pub const STABLE_EVENT_TYPE: &str = "m.rtc.invite";
+
+/// The type of the event that turns a notification down, as deployed clients
+/// send it (from MSC4310).
+pub const DECLINE_EVENT_TYPE: &str = "org.matrix.msc4310.rtc.decline";
+
+/// The type MSC4075 gives the event that turns a notification down.
+pub const STABLE_DECLINE_EVENT_TYPE: &str = "m.rtc.decline";
 
 /// How long a notification is good for unless it says otherwise.
 pub const DEFAULT_LIFETIME_MS: u64 = 90_000;
@@ -153,8 +178,188 @@ impl Notification {
     pub fn is_for(&self, user_id: &str, sender: &str, origin_server_ts: u64, now_ms: u64) -> bool {
         sender != user_id
             && now_ms < self.expires_ts(origin_server_ts, now_ms)
-            && (self.mentions.room || self.mentions.user_ids.iter().any(|id| id == user_id))
+            && self.mentions(user_id)
     }
+
+    fn mentions(&self, user_id: &str) -> bool {
+        self.mentions.room || self.mentions.user_ids.iter().any(|id| id == user_id)
+    }
+}
+
+/// What an event of type [`EVENT_TYPE`] or [`STABLE_EVENT_TYPE`] says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Received {
+    /// A notification that a call has started, or an invite to it.
+    Invite(Invite),
+    /// Its sender takes back what it sent under this sticky key, which is
+    /// the slot of the call. A notification that was redacted is taken back
+    /// as well.
+    Withdrawn {
+        /// The sticky key, which is the slot ID.
+        sticky_key: String,
+    },
+}
+
+impl Received {
+    /// Reads an event of type [`EVENT_TYPE`] or [`STABLE_EVENT_TYPE`].
+    ///
+    /// Content of either shape is read under either name. The older shape
+    /// has a `notification_type` and may refer to the sender's membership
+    /// instead of its slot; the newer one has a sticky key equal to its
+    /// slot ID, which the stable name requires. A notification has to
+    /// mention the room or at least one user.
+    ///
+    /// # Errors
+    ///
+    /// If the event is of another type, or its content is not one of these.
+    pub fn parse(event_type: &str, content: &Value) -> Result<Self, serde_json::Error> {
+        let stable = match event_type {
+            EVENT_TYPE => false,
+            STABLE_EVENT_TYPE => true,
+            _ => return Err(invalid("not a call notification")),
+        };
+        let fields = content
+            .as_object()
+            .ok_or_else(|| invalid("not an object"))?;
+        let sticky_key = sticky_key(content)?.map(ToOwned::to_owned);
+        if let Some(sticky_key) = &sticky_key
+            && fields.keys().all(|key| STICKY_KEYS.contains(&key.as_str()))
+        {
+            return Ok(Self::Withdrawn {
+                sticky_key: sticky_key.clone(),
+            });
+        }
+        let notification = Notification::parse(content)?;
+        if !notification.mentions.room && notification.mentions.user_ids.is_empty() {
+            return Err(invalid("mentions neither the room nor anyone"));
+        }
+        match (&notification.slot_id, &sticky_key) {
+            (Some(slot_id), Some(key)) if slot_id != key => {
+                return Err(invalid("the sticky key is not the slot ID"));
+            }
+            (None, _) | (_, None) if stable => {
+                return Err(invalid("an invite needs a slot ID and a sticky key"));
+            }
+            _ => {}
+        }
+        Ok(Self::Invite(Invite {
+            notification,
+            sticky_key,
+            stable,
+        }))
+    }
+}
+
+/// A notification that a call has started, read from an event of either
+/// name: see [`Received::parse`].
+///
+/// Whether to ring for it or just notify is for the client to decide, as
+/// MSC4075 has it now, such as ringing in a direct chat and notifying in a
+/// group. [`kind`](Self::kind) says what an older sender asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    notification: Notification,
+    sticky_key: Option<String>,
+    stable: bool,
+}
+
+impl Invite {
+    /// What it says.
+    pub fn notification(&self) -> &Notification {
+        &self.notification
+    }
+
+    /// The slot of the call, if it says. An older sender may only refer to
+    /// its membership: see [`membership_event_id`](Self::membership_event_id).
+    pub fn slot_id(&self) -> Option<&str> {
+        self.notification
+            .slot_id
+            .as_deref()
+            .or(self.sticky_key.as_deref())
+    }
+
+    /// The key it was sent sticky under, if it was: its slot ID. A later
+    /// event of its sender under the same key takes its place.
+    pub fn sticky_key(&self) -> Option<&str> {
+        self.sticky_key.as_deref()
+    }
+
+    /// Whether it came under [`STABLE_EVENT_TYPE`].
+    pub fn is_stable(&self) -> bool {
+        self.stable
+    }
+
+    /// How insistent the sender meant it to be, if it is an older one that
+    /// says. Otherwise it is for the client to decide.
+    pub fn kind(&self) -> Option<Kind> {
+        self.notification.kind()
+    }
+
+    /// The membership event it refers to, if it says.
+    pub fn membership_event_id(&self) -> Option<&str> {
+        self.notification.membership_event_id()
+    }
+
+    /// When it stops being good, given when the sender's homeserver says the
+    /// event was sent. Under [`EVENT_TYPE`] the sender's clock may run up to
+    /// twenty seconds ahead of its homeserver's, as the reference client
+    /// allows; under [`STABLE_EVENT_TYPE`] the earlier of the two counts, as
+    /// MSC4075 has it. Never more than two minutes from now.
+    pub fn expires_ts(&self, origin_server_ts: u64, now_ms: u64) -> u64 {
+        if !self.stable {
+            return self.notification.expires_ts(origin_server_ts, now_ms);
+        }
+        self.notification
+            .sender_ts
+            .min(origin_server_ts)
+            .saturating_add(self.notification.lifetime.min(MAX_LIFETIME_MS))
+            .min(now_ms.saturating_add(MAX_LIFETIME_MS))
+    }
+
+    /// Whether it is one to act on now for the given user: it is from
+    /// someone else, has not run out, and mentions the user or the room.
+    /// Whether the sender may mention the room, whether the user is in the
+    /// call already or has turned it down, whether its slot is open and
+    /// whether a later event of its sender took its place, is for the
+    /// caller to know.
+    pub fn is_for(&self, user_id: &str, sender: &str, origin_server_ts: u64, now_ms: u64) -> bool {
+        sender != user_id
+            && now_ms < self.expires_ts(origin_server_ts, now_ms)
+            && self.notification.mentions(user_id)
+    }
+}
+
+/// The ID of the notification event that the content of an event of type
+/// [`DECLINE_EVENT_TYPE`] or [`STABLE_DECLINE_EVENT_TYPE`] turns down: the
+/// one its `m.reference` relation points at, which is also its sticky key
+/// when it was sent sticky. `None` if it says neither, or the two differ.
+pub fn declined_event_id(content: &Value) -> Option<&str> {
+    let relation = &content["m.relates_to"];
+    let related = (relation["rel_type"] == "m.reference")
+        .then(|| relation["event_id"].as_str())
+        .flatten();
+    match (related, sticky_key(content).ok()?) {
+        (Some(related), Some(key)) if related != key => None,
+        (related, key) => related.or(key),
+    }
+}
+
+/// The names of the sticky key in an event's content: MSC4354's and its
+/// unstable one.
+const STICKY_KEYS: [&str; 2] = ["sticky_key", "msc4354_sticky_key"];
+
+/// The sticky key in an event's content, if it has one.
+fn sticky_key(content: &Value) -> Result<Option<&str>, serde_json::Error> {
+    let mut keys = STICKY_KEYS.iter().map(|name| &content[name]);
+    match keys.find(|key| !key.is_null()) {
+        None => Ok(None),
+        Some(Value::String(key)) => Ok(Some(key)),
+        Some(_) => Err(invalid("the sticky key is not a string")),
+    }
+}
+
+fn invalid(message: &str) -> serde_json::Error {
+    serde_json::Error::custom(message)
 }
 
 #[cfg(test)]
@@ -218,5 +423,202 @@ mod tests {
         assert_eq!(early.expires_ts(1000, 2000), 11_000);
 
         assert!(Notification::parse(&json!({ "sender_ts": 1, "lifetime": 1 })).is_err());
+    }
+
+    fn read_invite(event_type: &str, content: &Value) -> Invite {
+        match Received::parse(event_type, content).unwrap() {
+            Received::Invite(invite) => invite,
+            withdrawn @ Received::Withdrawn { .. } => panic!("expected an invite: {withdrawn:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_an_invite_of_msc4075() {
+        let content = json!({
+            "slot_id": "m.call#room",
+            "sender_ts": 1000,
+            "lifetime": 90_000,
+            "m.mentions": { "user_ids": ["@me:x"] },
+            "sticky_key": "m.call#room",
+        });
+        let invite = read_invite(STABLE_EVENT_TYPE, &content);
+        assert!(invite.is_stable());
+        assert_eq!(invite.slot_id(), Some("m.call#room"));
+        assert_eq!(invite.sticky_key(), Some("m.call#room"));
+        // Whether to ring is up to the client.
+        assert_eq!(invite.kind(), None);
+        assert_eq!(invite.membership_event_id(), None);
+        assert!(invite.is_for("@me:x", "@them:x", 1000, 2000));
+        assert!(!invite.is_for("@other:x", "@them:x", 1000, 2000));
+        assert!(!invite.is_for("@me:x", "@me:x", 1000, 2000));
+        assert_eq!(invite.expires_ts(1000, 2000), 91_000);
+        assert!(!invite.is_for("@me:x", "@them:x", 1000, 91_000));
+        // A sender whose clock runs ahead is held to its homeserver's, by
+        // however little: under this name there is no leeway.
+        let ahead = with(&content, "sender_ts", json!(6000));
+        assert_eq!(
+            read_invite(STABLE_EVENT_TYPE, &ahead).expires_ts(1000, 2000),
+            91_000
+        );
+        // Under the older name, five seconds ahead is still allowed.
+        assert_eq!(
+            read_invite(EVENT_TYPE, &ahead).expires_ts(1000, 2000),
+            96_000
+        );
+        // Never more than two minutes from now, whatever it says.
+        let long = with(&content, "lifetime", json!(600_000));
+        assert_eq!(
+            read_invite(STABLE_EVENT_TYPE, &long).expires_ts(1000, 2000),
+            121_000
+        );
+    }
+
+    fn with(content: &Value, field: &str, value: Value) -> Value {
+        let mut content = content.clone();
+        content[field] = value;
+        content
+    }
+
+    fn without(content: &Value, field: &str) -> Value {
+        let mut content = content.clone();
+        content.as_object_mut().unwrap().remove(field);
+        content
+    }
+
+    #[test]
+    fn reads_either_shape_under_the_older_name() {
+        // As the reference client sends it now: sticky, with a slot.
+        let sticky = json!({
+            "slot_id": "m.call#ROOM",
+            "m.mentions": { "user_ids": [], "room": true },
+            "notification_type": "ring",
+            "m.relates_to": { "rel_type": "m.reference", "event_id": "$membership" },
+            "sender_ts": 1000,
+            "lifetime": 90_000,
+            "msc4354_sticky_key": "m.call#ROOM",
+        });
+        let invite = read_invite(EVENT_TYPE, &sticky);
+        assert!(!invite.is_stable());
+        assert_eq!(invite.kind(), Some(Kind::Ring));
+        assert_eq!(invite.slot_id(), Some("m.call#ROOM"));
+        assert_eq!(invite.sticky_key(), Some("m.call#ROOM"));
+        assert_eq!(invite.membership_event_id(), Some("$membership"));
+        assert!(invite.is_for("@me:x", "@them:x", 1000, 2000));
+
+        // As older clients send it, and as we do: no slot and not sticky.
+        let ours = Notification::new(&Slot::room_call(), Kind::Ring, None, "$m", 1000);
+        let invite = read_invite(EVENT_TYPE, &serde_json::to_value(&ours).unwrap());
+        assert_eq!(invite.notification(), &ours);
+        assert_eq!(invite.sticky_key(), None);
+        let older = without(&serde_json::to_value(&ours).unwrap(), "slot_id");
+        let invite = read_invite(EVENT_TYPE, &older);
+        assert_eq!(invite.slot_id(), None);
+        assert_eq!(invite.membership_event_id(), Some("$m"));
+
+        // The newer shape under the older name.
+        let newer = json!({
+            "slot_id": "m.call#room",
+            "sender_ts": 1000,
+            "lifetime": 90_000,
+            "m.mentions": { "room": true },
+            "sticky_key": "m.call#room",
+        });
+        let invite = read_invite(EVENT_TYPE, &newer);
+        assert_eq!(invite.kind(), None);
+        assert_eq!(invite.slot_id(), Some("m.call#room"));
+    }
+
+    #[test]
+    fn reads_an_invite_taken_back() {
+        for (event_type, content, key) in [
+            (
+                STABLE_EVENT_TYPE,
+                json!({ "sticky_key": "m.call#room" }),
+                "m.call#room",
+            ),
+            (
+                EVENT_TYPE,
+                json!({ "msc4354_sticky_key": "m.call#ROOM" }),
+                "m.call#ROOM",
+            ),
+        ] {
+            assert_eq!(
+                Received::parse(event_type, &content).unwrap(),
+                Received::Withdrawn {
+                    sticky_key: key.to_owned()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_what_is_not_an_invite() {
+        let fine = json!({
+            "slot_id": "m.call#room",
+            "sender_ts": 1000,
+            "lifetime": 90_000,
+            "m.mentions": { "user_ids": ["@me:x"] },
+            "sticky_key": "m.call#room",
+        });
+        assert!(Received::parse(STABLE_EVENT_TYPE, &fine).is_ok());
+        let without = |field: &str| without(&fine, field);
+        let with = |field: &str, value: Value| with(&fine, field, value);
+        for (event_type, content) in [
+            ("m.room.message", fine.clone()),
+            (STABLE_EVENT_TYPE, json!("ring")),
+            // A redacted one has nothing left to say.
+            (STABLE_EVENT_TYPE, json!({})),
+            (STABLE_EVENT_TYPE, without("slot_id")),
+            (STABLE_EVENT_TYPE, without("sticky_key")),
+            (STABLE_EVENT_TYPE, without("sender_ts")),
+            (STABLE_EVENT_TYPE, without("lifetime")),
+            (STABLE_EVENT_TYPE, without("m.mentions")),
+            (STABLE_EVENT_TYPE, with("sticky_key", json!("m.call#other"))),
+            (STABLE_EVENT_TYPE, with("sticky_key", json!(7))),
+            (STABLE_EVENT_TYPE, with("m.mentions", json!({}))),
+            (
+                STABLE_EVENT_TYPE,
+                with("m.mentions", json!({ "room": false, "user_ids": [] })),
+            ),
+            (EVENT_TYPE, with("sticky_key", json!("m.call#other"))),
+            (EVENT_TYPE, with("m.mentions", json!({}))),
+        ] {
+            assert!(
+                Received::parse(event_type, &content).is_err(),
+                "{event_type} {content}"
+            );
+        }
+        // The older name needs no sticky key, nor a slot.
+        assert!(Received::parse(EVENT_TYPE, &without("sticky_key")).is_ok());
+        assert!(Received::parse(EVENT_TYPE, &without("slot_id")).is_ok());
+    }
+
+    #[test]
+    fn reads_which_invite_a_decline_turns_down() {
+        // As MSC4075 has it, and as the reference client sends it.
+        for sticky_key in ["sticky_key", "msc4354_sticky_key"] {
+            let content = json!({
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$invite" },
+                sticky_key: "$invite",
+            });
+            assert_eq!(declined_event_id(&content), Some("$invite"));
+        }
+        // Without stickiness, from a homeserver that has none.
+        let content =
+            json!({ "m.relates_to": { "rel_type": "m.reference", "event_id": "$invite" } });
+        assert_eq!(declined_event_id(&content), Some("$invite"));
+        assert_eq!(
+            declined_event_id(&json!({ "sticky_key": "$invite" })),
+            Some("$invite")
+        );
+        // Two answers that differ are none.
+        let content = json!({
+            "m.relates_to": { "rel_type": "m.reference", "event_id": "$invite" },
+            "sticky_key": "$other",
+        });
+        assert_eq!(declined_event_id(&content), None);
+        let content = json!({ "m.relates_to": { "rel_type": "m.thread", "event_id": "$invite" } });
+        assert_eq!(declined_event_id(&content), None);
+        assert_eq!(declined_event_id(&json!({})), None);
     }
 }

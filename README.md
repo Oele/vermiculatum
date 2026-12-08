@@ -42,7 +42,11 @@ What is there:
   deployed clients treat it: memberships count;
 - replacing a media key that has grown old, an hour by default;
 - telling the room that a call has started, so that other clients ring or
-  notify (MSC4075);
+  notify (MSC4075). It goes out as `org.matrix.msc4075.rtc.notification`
+  with a `notification_type`, which is what Element X rings for. For
+  clients that ring themselves, `notification::Received` reads both that
+  name and MSC4075's newer `m.rtc.invite`, in either shape, including an
+  invite taken back, and `notification::declined_event_id` reads a decline;
 - tokens for the LiveKit SFUs of the members, from the homeserver (MSC4195)
   or from the standalone token service that came before. Such a service
   sees our OpenID token, which proves who we are to whoever holds it, so it
