@@ -45,7 +45,7 @@ async fn joined_client(server: &MockServer, features: Value) -> SdkClient {
 #[tokio::test]
 async fn encrypted_join_requires_the_server_to_confirm_the_ciphertext_is_sticky() {
     let server = MockServer::start().await;
-    let client = joined_client(&server, json!({ "org.matrix.msc4143.stable": true })).await;
+    let client = joined_client(&server, json!({ "org.matrix.msc4354.stable": true })).await;
     Mock::given(method("GET"))
         .and(path_regex(r"/state/m\.room\.encryption/?$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -164,6 +164,16 @@ async fn check_sticky_duration(features: Value, parameter: &str) {
 }
 
 #[tokio::test]
+async fn stable_sticky_server_gets_sticky_duration_on_join_and_delayed_leave() {
+    check_sticky_duration(
+        json!({ "org.matrix.msc4354.stable": true, "org.matrix.msc4143.stable": true }),
+        "sticky_duration_ms",
+    )
+    .await;
+}
+
+// A homeserver with stable MatrixRTC that does not mention MSC4354 at all.
+#[tokio::test]
 async fn stable_rtc_server_gets_sticky_duration_on_join_and_delayed_leave() {
     check_sticky_duration(
         json!({ "org.matrix.msc4143.stable": true, "org.matrix.msc4195.stable": true }),
@@ -181,10 +191,9 @@ async fn msc4354_server_gets_prefixed_sticky_duration_on_join_and_delayed_leave(
     .await;
 }
 
-#[tokio::test]
-async fn rtc_transports_alone_do_not_advertise_sticky_memberships() {
+async fn check_no_sticky_events(features: Value) {
     let server = MockServer::start().await;
-    let client = joined_client(&server, json!({ "org.matrix.msc4195.stable": true })).await;
+    let client = joined_client(&server, features).await;
     let error = client
         .send_sticky_event(ROOM, EVENT_TYPE, DURATION, json!({}))
         .await
@@ -197,4 +206,22 @@ async fn rtc_transports_alone_do_not_advertise_sticky_memberships() {
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     let requests = server.received_requests().await.unwrap();
     assert!(requests.iter().all(|request| request.method != "PUT"));
+}
+
+#[tokio::test]
+async fn rtc_transports_alone_do_not_advertise_sticky_memberships() {
+    check_no_sticky_events(json!({ "org.matrix.msc4195.stable": true })).await;
+}
+
+// What Synapse 1.166 says with MSC4143 on and MSC4354 off. It would take a
+// membership sent with a sticky duration as an ordinary event.
+#[tokio::test]
+async fn stable_rtc_without_sticky_events_does_not_advertise_sticky_memberships() {
+    check_no_sticky_events(json!({
+        "org.matrix.msc4143": true,
+        "org.matrix.msc4143.stable": true,
+        "org.matrix.msc4195.stable": true,
+        "org.matrix.msc4354": false,
+    }))
+    .await;
 }

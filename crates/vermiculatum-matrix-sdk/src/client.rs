@@ -138,6 +138,33 @@ const DELAYED_EVENT_UPDATE_PREFIXES: [Option<&str>; 3] = [
 const STABLE_STICKY_PARAMETER: &str = "sticky_duration_ms";
 const MSC4354_STICKY_PARAMETER: &str = "org.matrix.msc4354.sticky_duration_ms";
 
+/// The parameter that makes an event sticky on a homeserver with these
+/// `unstable_features`, or `None` when it does not have sticky events.
+///
+/// MSC4354's own flags count first. MSC4354 names only the unstable one;
+/// `org.matrix.msc4354.stable` is what a server would advertise for the
+/// stable names by the convention other MSCs follow.
+///
+/// `org.matrix.msc4143.stable` is about the identifiers of MatrixRTC, such
+/// as `m.rtc.member` and its transports endpoint. Stable memberships are
+/// sticky events, and some homeservers advertise only that flag and take the
+/// stable parameter. But Synapse advertises it also with MSC4354 turned off,
+/// and then takes an event sent with a sticky duration as an ordinary one,
+/// which no client counts as a membership. Synapse then lists
+/// `org.matrix.msc4354` as `false`, so that answer wins.
+fn sticky_parameter_of(features: &Value) -> Option<&'static str> {
+    let msc4354 = &features["org.matrix.msc4354"];
+    let stable = features["org.matrix.msc4354.stable"] == true
+        || (features["org.matrix.msc4143.stable"] == true && *msc4354 != false);
+    if *msc4354 == true {
+        Some(MSC4354_STICKY_PARAMETER)
+    } else if stable {
+        Some(STABLE_STICKY_PARAMETER)
+    } else {
+        None
+    }
+}
+
 /// A logged-in matrix-rust-sdk client, as vermiculatum's Matrix client.
 #[derive(Clone, Debug)]
 pub struct SdkClient {
@@ -292,21 +319,12 @@ impl SdkClient {
         let versions = self
             .request(Method::GET, "/_matrix/client/versions", &[], None)
             .await?;
-        let features = &versions["unstable_features"];
-        if features["org.matrix.msc4354"] == true {
-            Ok(MSC4354_STICKY_PARAMETER)
-        } else if features["org.matrix.msc4143.stable"] == true {
-            // Stable RTC membership requires sticky events. Some homeservers
-            // advertise that support without the experimental MSC4354 flag.
-            Ok(STABLE_STICKY_PARAMETER)
-        } else {
-            Err(Error::Refused {
-                status: StatusCode::NOT_FOUND,
-                errcode: "M_UNRECOGNIZED".to_owned(),
-                message: "the homeserver has no sticky events".to_owned(),
-                retry_after_ms: None,
-            })
-        }
+        sticky_parameter_of(&versions["unstable_features"]).ok_or_else(|| Error::Refused {
+            status: StatusCode::NOT_FOUND,
+            errcode: "M_UNRECOGNIZED".to_owned(),
+            message: "the homeserver has no sticky events".to_owned(),
+            retry_after_ms: None,
+        })
     }
 
     /// The sticky membership events the homeserver has for a room right
@@ -788,6 +806,44 @@ fn encode(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sticky_event_flags_make_memberships_sticky() {
+        let of = |features: Value| sticky_parameter_of(&features);
+        assert_eq!(
+            of(json!({ "org.matrix.msc4354": true })),
+            Some(MSC4354_STICKY_PARAMETER)
+        );
+        assert_eq!(
+            of(json!({ "org.matrix.msc4354.stable": true })),
+            Some(STABLE_STICKY_PARAMETER)
+        );
+        assert_eq!(
+            of(json!({ "org.matrix.msc4354": true, "org.matrix.msc4354.stable": true })),
+            Some(MSC4354_STICKY_PARAMETER)
+        );
+        // A homeserver with stable MatrixRTC that does not mention MSC4354.
+        assert_eq!(
+            of(json!({
+                "org.matrix.msc4140": true,
+                "org.matrix.msc4143.stable": true,
+                "org.matrix.msc4195.stable": true,
+            })),
+            Some(STABLE_STICKY_PARAMETER)
+        );
+        // Synapse 1.166 with MSC4143 on and MSC4354 off.
+        assert_eq!(
+            of(json!({
+                "org.matrix.msc4143": true,
+                "org.matrix.msc4143.stable": true,
+                "org.matrix.msc4195.stable": true,
+                "org.matrix.msc4354": false,
+            })),
+            None
+        );
+        assert_eq!(of(json!({})), None);
+        assert_eq!(of(Value::Null), None);
+    }
 
     #[test]
     fn tells_the_refusals_apart() {

@@ -72,7 +72,9 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
     Mock::given(method("GET"))
         .and(path("/_matrix/client/versions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "versions": ["v1.11"], "unstable_features": {"org.matrix.msc4143.stable": true}
+            "versions": ["v1.11"], "unstable_features": {
+                "org.matrix.msc4143.stable": true, "org.matrix.msc4354.stable": true,
+            }
         })))
         .mount(&server)
         .await;

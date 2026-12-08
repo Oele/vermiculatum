@@ -146,13 +146,19 @@ the older `m.call#ROOM` appear in the same list. Other slot IDs remain
 case-sensitive. A sticky membership has a random ID, available through
 `call.member_id()`.
 
-The adapter accepts either the experimental `org.matrix.msc4354` flag or
-`org.matrix.msc4143.stable` from the homeserver's `/versions` response.
-In an encrypted room matrix-rust-sdk 0.20 sends encrypted membership with
-the MSC4354 duration parameter. On a server that advertises only stable RTC,
-the adapter checks that the server stored the encrypted event with the
-requested duration. If the server ignores that parameter, joining returns
-`Unsupported`.
+The adapter sends sticky memberships to a homeserver whose `/versions`
+response lists `org.matrix.msc4354` (with the prefixed duration parameter),
+or `org.matrix.msc4354.stable` or `org.matrix.msc4143.stable` (with the
+stable `sticky_duration_ms`). `org.matrix.msc4143.stable` counts only while
+the server does not list `org.matrix.msc4354` as `false`. Synapse advertises
+stable MatrixRTC also with sticky events turned off, says so with that
+`false`, and would store a membership sent with a sticky duration as an
+ordinary event that nobody sees as a membership. Without any of these,
+joining with `Format::Sticky` returns `Unsupported`. In an encrypted room matrix-rust-sdk 0.20 sends
+encrypted membership with the MSC4354 duration parameter. On a server that
+advertises only the stable flag, the adapter checks that the server stored
+the encrypted event with the requested duration. If the server ignores that
+parameter, joining returns `Unsupported`.
 
 By default media keys are taken from any device of a member. `join_with`
 takes a `Trust` that narrows that to devices signed by their owner, or to
