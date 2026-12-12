@@ -12,6 +12,10 @@ such as LiveKit's.
   application, and builds natively and for `wasm32-unknown-unknown`.
 - `crates/vermiculatum-matrix-sdk` connects the core to matrix-rust-sdk.
 
+It is what [Smaltino](https://smaltino.org/) makes its calls with. The
+[calls page](https://smaltino.org/calls/) there says what vermiculatum was
+tested with, and when.
+
 ## Status
 
 Early, but it makes real calls. End-to-end encrypted video in both
