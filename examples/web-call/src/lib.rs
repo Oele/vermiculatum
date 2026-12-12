@@ -1,4 +1,4 @@
-//! vermiculatum in a browser: joins the call of a room from wasm, reports
+//! Vermiculatum in a browser: joins the call of a room from wasm, reports
 //! what happens on the console, and leaves again.
 
 #![recursion_limit = "256"]
@@ -52,7 +52,7 @@ async fn call(
     client
         .matrix_auth()
         .login_username(&username, &password)
-        .initial_device_display_name("vermiculatum in a browser")
+        .initial_device_display_name("Vermiculatum in a browser")
         .await
         .map_err(|e| text(&e))?;
     let response = client

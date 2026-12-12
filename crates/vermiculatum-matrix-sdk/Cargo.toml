@@ -1,6 +1,6 @@
 [package]
 name = "vermiculatum-matrix-sdk"
-description = "Lets vermiculatum signal calls through matrix-rust-sdk"
+description = "Lets Vermiculatum signal calls through matrix-rust-sdk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

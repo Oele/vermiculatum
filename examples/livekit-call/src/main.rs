@@ -1,4 +1,4 @@
-//! A call with media: vermiculatum does the Matrix side, LiveKit's SDK the
+//! A call with media: Vermiculatum does the Matrix side, LiveKit's SDK the
 //! rest. It publishes a moving test picture and counts the video frames it
 //! gets from the others, on its own SFU and on those of members who
 //! publish elsewhere.
@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     client
         .matrix_auth()
         .login_username(&username, &password)
-        .initial_device_display_name("vermiculatum media example")
+        .initial_device_display_name("Vermiculatum media example")
         .await?;
     let response = client.sync_once(SyncSettings::default()).await?;
     let matrix_room = client
@@ -106,7 +106,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let join = vermiculatum_matrix_sdk::join(&matrix_room, Slot::room_call(), Some(config));
     let mut call = Box::pin(join).await?;
 
-    // The media side. The keys vermiculatum hands us go into LiveKit's key
+    // The media side. The keys Vermiculatum hands us go into LiveKit's key
     // provider, set up the way MSC4195 says.
     let key_provider = KeyProvider::new(KeyProviderOptions {
         // `KEY_RING` is for trying another size than the MSC's.

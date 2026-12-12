@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     client
         .matrix_auth()
         .login_username(&username, &password)
-        .initial_device_display_name("vermiculatum example")
+        .initial_device_display_name("Vermiculatum example")
         .await?;
     if env::var_os("CROSS_SIGN").is_some() {
         let encryption = client.encryption();

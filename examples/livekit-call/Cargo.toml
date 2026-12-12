@@ -1,6 +1,6 @@
 [package]
 name = "livekit-call"
-description = "A call with media: vermiculatum for the Matrix side, LiveKit's SDK for the rest"
+description = "A call with media: Vermiculatum for the Matrix side, LiveKit's SDK for the rest"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"

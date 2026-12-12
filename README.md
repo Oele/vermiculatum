@@ -1,8 +1,8 @@
-# vermiculatum
+# Vermiculatum
 
 MatrixRTC call signalling in Rust, under a permissive licence.
 
-vermiculatum does the Matrix side of a call: announcing that a device has
+Vermiculatum does the Matrix side of a call: announcing that a device has
 joined, keeping that announcement alive, exchanging media keys, and reading
 who else is there. It leaves the media itself to the client of the transport,
 such as LiveKit's.
@@ -13,7 +13,7 @@ such as LiveKit's.
 - `crates/vermiculatum-matrix-sdk` connects the core to matrix-rust-sdk.
 
 It is what [Smaltino](https://smaltino.org/) makes its calls with. The
-[calls page](https://smaltino.org/calls/) there says what vermiculatum was
+[calls page](https://smaltino.org/calls/) there says what Vermiculatum was
 tested with, and when.
 
 ## Status
@@ -193,7 +193,7 @@ when (`upkeep`, `keys`), and a driver that runs those against a Matrix client
 
 ## Origin
 
-vermiculatum is written from the public Matrix spec proposals (MSC3401,
+Vermiculatum is written from the public Matrix spec proposals (MSC3401,
 MSC4143, MSC4140, MSC4195, MSC4354) and from the Apache-2.0 matrix-js-sdk. It
 is not derived from any AGPL implementation.
 

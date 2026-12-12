@@ -1,6 +1,6 @@
 [package]
 name = "web-call"
-description = "vermiculatum in a browser: joins a call from wasm and reports what happens"
+description = "Vermiculatum in a browser: joins a call from wasm and reports what happens"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"

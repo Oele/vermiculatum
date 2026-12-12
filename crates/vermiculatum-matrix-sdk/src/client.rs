@@ -165,7 +165,7 @@ fn sticky_parameter_of(features: &Value) -> Option<&'static str> {
     }
 }
 
-/// A logged-in matrix-rust-sdk client, as vermiculatum's Matrix client.
+/// A logged-in matrix-rust-sdk client, as Vermiculatum's Matrix client.
 #[derive(Clone, Debug)]
 pub struct SdkClient {
     client: Client,
