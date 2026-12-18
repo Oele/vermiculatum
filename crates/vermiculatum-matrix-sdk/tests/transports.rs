@@ -93,6 +93,38 @@ async fn without_the_endpoint_the_well_known_counts() {
     assert_eq!(transports(&server).await.len(), 1);
 }
 
+fn not_found() -> ResponseTemplate {
+    ResponseTemplate::new(404)
+        .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Not found" }))
+}
+
+// Some homeservers answer M_NOT_FOUND for a path they do not have.
+#[tokio::test]
+async fn not_found_at_a_path_tries_the_next() {
+    let server = MockServer::start().await;
+    let listed = json!({ "type": "livekit", "livekit_service_url": "https://other.example.org" });
+    serve(&server, STABLE, not_found()).await;
+    serve(
+        &server,
+        UNSTABLE,
+        ResponseTemplate::new(200).set_body_json(json!({ "transports": [listed.clone()] })),
+    )
+    .await;
+    assert_eq!(transports(&server).await, [listed]);
+}
+
+#[tokio::test]
+async fn not_found_at_both_paths_falls_back_to_the_well_known() {
+    let server = MockServer::start().await;
+    serve(&server, STABLE, not_found()).await;
+    serve(&server, UNSTABLE, ResponseTemplate::new(404)).await;
+    well_known(&server).await;
+    assert_eq!(
+        transports(&server).await,
+        [json!({ "type": "livekit", "livekit_service_url": "https://jwt.example.org" })]
+    );
+}
+
 #[tokio::test]
 async fn nothing_anywhere_is_nothing() {
     let server = MockServer::start().await;

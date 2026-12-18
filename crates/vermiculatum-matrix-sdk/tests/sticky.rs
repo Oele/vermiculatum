@@ -14,10 +14,14 @@ const EVENT_TYPE: &str = "m.rtc.member";
 const DURATION: u64 = 3_600_000;
 
 async fn joined_client(server: &MockServer, features: Value) -> SdkClient {
+    joined_client_of(server, json!(["v1.11"]), features).await
+}
+
+async fn joined_client_of(server: &MockServer, versions: Value, features: Value) -> SdkClient {
     Mock::given(method("GET"))
         .and(path("/_matrix/client/versions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "versions": ["v1.11"], "unstable_features": features,
+            "versions": versions, "unstable_features": features,
         })))
         .mount(server)
         .await;
@@ -122,8 +126,12 @@ async fn encrypted_join_requires_the_server_to_confirm_the_ciphertext_is_sticky(
 }
 
 async fn check_sticky_duration(features: Value, parameter: &str) {
+    check_sticky_duration_of(json!(["v1.11"]), features, parameter).await;
+}
+
+async fn check_sticky_duration_of(versions: Value, features: Value, parameter: &str) {
     let server = MockServer::start().await;
-    let client = joined_client(&server, features).await;
+    let client = joined_client_of(&server, versions, features).await;
     let join =
         json!({ "member": { "membership": "join", "id": "member" }, "sticky_key": "member" });
     let leave =
@@ -177,6 +185,18 @@ async fn stable_sticky_server_gets_sticky_duration_on_join_and_delayed_leave() {
 async fn stable_rtc_server_gets_sticky_duration_on_join_and_delayed_leave() {
     check_sticky_duration(
         json!({ "org.matrix.msc4143.stable": true, "org.matrix.msc4195.stable": true }),
+        "sticky_duration_ms",
+    )
+    .await;
+}
+
+// A homeserver with Matrix 1.20 that no longer lists the flags of the MSCs
+// it now has under their specified names, and says the prefixed form is off.
+#[tokio::test]
+async fn matrix_1_20_server_gets_sticky_duration_on_join_and_delayed_leave() {
+    check_sticky_duration_of(
+        json!(["v1.19", "v1.20"]),
+        json!({ "org.matrix.msc4354": false }),
         "sticky_duration_ms",
     )
     .await;

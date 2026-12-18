@@ -138,13 +138,19 @@ const DELAYED_EVENT_UPDATE_PREFIXES: [Option<&str>; 3] = [
 const STABLE_STICKY_PARAMETER: &str = "sticky_duration_ms";
 const MSC4354_STICKY_PARAMETER: &str = "org.matrix.msc4354.sticky_duration_ms";
 
-/// The parameter that makes an event sticky on a homeserver with these
-/// `unstable_features`, or `None` when it does not have sticky events.
+/// The parameter that makes an event sticky on a homeserver that answers
+/// `/versions` with this, or `None` when it does not have sticky events.
 ///
-/// MSC4354's own flags count first. MSC4354 names only the unstable one;
-/// `org.matrix.msc4354.stable` is what a server would advertise for the
-/// stable names by the convention other MSCs follow.
+/// MSC4354's own unstable flag counts first: it is what homeservers have
+/// shipped longest, and one that lists it takes the prefixed parameter.
 ///
+/// Sticky events are in the specification since Matrix 1.20, so a homeserver
+/// that lists v1.20 or later takes the stable parameter, whatever its
+/// unstable flags say: `org.matrix.msc4354` being `false` then only says
+/// that the prefixed form is off.
+///
+/// Before that, `org.matrix.msc4354.stable` is what a server would advertise
+/// for the stable names by the convention other MSCs follow.
 /// `org.matrix.msc4143.stable` is about the identifiers of MatrixRTC, such
 /// as `m.rtc.member` and its transports endpoint. Stable memberships are
 /// sticky events, and some homeservers advertise only that flag and take the
@@ -152,9 +158,11 @@ const MSC4354_STICKY_PARAMETER: &str = "org.matrix.msc4354.sticky_duration_ms";
 /// and then takes an event sent with a sticky duration as an ordinary one,
 /// which no client counts as a membership. Synapse then lists
 /// `org.matrix.msc4354` as `false`, so that answer wins.
-fn sticky_parameter_of(features: &Value) -> Option<&'static str> {
+fn sticky_parameter_of(versions: &Value) -> Option<&'static str> {
+    let features = &versions["unstable_features"];
     let msc4354 = &features["org.matrix.msc4354"];
-    let stable = features["org.matrix.msc4354.stable"] == true
+    let stable = has_version(versions, STICKY_EVENTS_VERSION)
+        || features["org.matrix.msc4354.stable"] == true
         || (features["org.matrix.msc4143.stable"] == true && *msc4354 != false);
     if *msc4354 == true {
         Some(MSC4354_STICKY_PARAMETER)
@@ -163,6 +171,30 @@ fn sticky_parameter_of(features: &Value) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The first version of the specification with sticky events, MatrixRTC and
+/// delayed events.
+const STICKY_EVENTS_VERSION: (u32, u32) = (1, 20);
+
+/// Whether a `/versions` answer lists `v{major}.{minor}` or a later 1.x or
+/// higher version of the specification.
+fn has_version(versions: &Value, (major, minor): (u32, u32)) -> bool {
+    let Some(listed) = versions["versions"].as_array() else {
+        return false;
+    };
+    listed.iter().filter_map(Value::as_str).any(|version| {
+        let Some((listed_major, listed_minor)) = version
+            .strip_prefix('v')
+            .and_then(|version| version.split_once('.'))
+        else {
+            return false;
+        };
+        match (listed_major.parse::<u32>(), listed_minor.parse::<u32>()) {
+            (Ok(listed_major), Ok(listed_minor)) => (listed_major, listed_minor) >= (major, minor),
+            _ => false,
+        }
+    })
 }
 
 /// A logged-in matrix-rust-sdk client, as Vermiculatum's Matrix client.
@@ -319,7 +351,7 @@ impl SdkClient {
         let versions = self
             .request(Method::GET, "/_matrix/client/versions", &[], None)
             .await?;
-        sticky_parameter_of(&versions["unstable_features"]).ok_or_else(|| Error::Refused {
+        sticky_parameter_of(&versions).ok_or_else(|| Error::Refused {
             status: StatusCode::NOT_FOUND,
             errcode: "M_UNRECOGNIZED".to_owned(),
             message: "the homeserver has no sticky events".to_owned(),
@@ -395,6 +427,10 @@ impl SdkClient {
             }
             // Also what homeservers from before M_UNRECOGNIZED answer.
             Err(Error::Refused { status, .. }) if status == StatusCode::BAD_REQUEST => Ok(None),
+            // A GET of a list has nothing that could be gone, so any 404 is
+            // a path the homeserver does not have, whatever its errcode:
+            // some answer M_NOT_FOUND for that.
+            Err(Error::Refused { status, .. }) if status == StatusCode::NOT_FOUND => Ok(None),
             Err(error) if error.kind() == ErrorKind::Unsupported => Ok(None),
             Err(error) => Err(error),
         }
@@ -809,7 +845,9 @@ mod tests {
 
     #[test]
     fn only_sticky_event_flags_make_memberships_sticky() {
-        let of = |features: Value| sticky_parameter_of(&features);
+        let of = |features: Value| {
+            sticky_parameter_of(&json!({ "versions": ["v1.11"], "unstable_features": features }))
+        };
         assert_eq!(
             of(json!({ "org.matrix.msc4354": true })),
             Some(MSC4354_STICKY_PARAMETER)
@@ -843,6 +881,41 @@ mod tests {
         );
         assert_eq!(of(json!({})), None);
         assert_eq!(of(Value::Null), None);
+        assert_eq!(sticky_parameter_of(&Value::Null), None);
+    }
+
+    #[test]
+    fn matrix_1_20_has_sticky_events_with_their_stable_names() {
+        let of = |versions: Value, features: Value| {
+            sticky_parameter_of(&json!({ "versions": versions, "unstable_features": features }))
+        };
+        // A homeserver that has dropped the flags of the MSCs it now has
+        // under their specified names.
+        assert_eq!(
+            of(json!(["v1.19", "v1.20"]), json!({})),
+            Some(STABLE_STICKY_PARAMETER)
+        );
+        assert_eq!(
+            of(json!(["v1.21"]), json!({ "org.matrix.msc4354": false })),
+            Some(STABLE_STICKY_PARAMETER)
+        );
+        assert_eq!(
+            of(json!(["v2.0"]), json!({})),
+            Some(STABLE_STICKY_PARAMETER)
+        );
+        // The prefixed form still goes first where it is on.
+        assert_eq!(
+            of(json!(["v1.20"]), json!({ "org.matrix.msc4354": true })),
+            Some(MSC4354_STICKY_PARAMETER)
+        );
+        for older in [
+            json!(["r0.6.1", "v1.19"]),
+            json!(["v1.2"]),
+            json!(["v1.x"]),
+            json!([]),
+        ] {
+            assert_eq!(of(older, json!({ "org.matrix.msc4354": false })), None);
+        }
     }
 
     #[test]
