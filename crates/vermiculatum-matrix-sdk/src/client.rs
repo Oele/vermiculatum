@@ -197,6 +197,24 @@ fn has_version(versions: &Value, (major, minor): (u32, u32)) -> bool {
     })
 }
 
+/// The events in the sticky sections of a room in a sync response, each once.
+///
+/// Homeservers that have both names of the section, such as Asaroton since
+/// Matrix 1.20, give the same events under each.
+fn sticky_section_events(room: &Value) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    [&room["sticky"], &room["msc4354_sticky"]]
+        .into_iter()
+        .filter_map(|section| section["events"].as_array())
+        .flatten()
+        .filter(|event| match event["event_id"].as_str() {
+            Some(event_id) => seen.insert(event_id.to_owned()),
+            None => true,
+        })
+        .cloned()
+        .collect()
+}
+
 /// A logged-in matrix-rust-sdk client, as Vermiculatum's Matrix client.
 #[derive(Clone, Debug)]
 pub struct SdkClient {
@@ -385,14 +403,7 @@ impl SdkClient {
         let sync = self
             .request(Method::GET, "/_matrix/client/v3/sync", &query, None)
             .await?;
-        let room = &sync["rooms"]["join"][room_id];
-        let events = [&room["msc4354_sticky"], &room["sticky"]]
-            .into_iter()
-            .filter_map(|section| section["events"].as_array())
-            .flatten()
-            .cloned()
-            .collect();
-        Ok(events)
+        Ok(sticky_section_events(&sync["rooms"]["join"][room_id]))
     }
 
     /// Whether the homeserver says it has delayed events as they were
@@ -882,6 +893,23 @@ mod tests {
         assert_eq!(of(json!({})), None);
         assert_eq!(of(Value::Null), None);
         assert_eq!(sticky_parameter_of(&Value::Null), None);
+    }
+
+    #[test]
+    fn sticky_events_under_both_names_count_once() {
+        let event = |id: &str| json!({ "event_id": id, "type": "m.rtc.member" });
+        let room = json!({
+            "sticky": { "events": [event("$a"), event("$b")] },
+            "msc4354_sticky": { "events": [event("$b"), event("$a"), event("$c")] },
+        });
+        let ids: Vec<Value> = sticky_section_events(&room)
+            .into_iter()
+            .map(|event| event["event_id"].clone())
+            .collect();
+        assert_eq!(ids, [json!("$a"), json!("$b"), json!("$c")]);
+        let only_prefixed = json!({ "msc4354_sticky": { "events": [event("$d")] } });
+        assert_eq!(sticky_section_events(&only_prefixed).len(), 1);
+        assert_eq!(sticky_section_events(&Value::Null), Vec::<Value>::new());
     }
 
     #[test]
