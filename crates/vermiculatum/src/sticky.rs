@@ -27,12 +27,17 @@ pub const EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
 pub const STABLE_EVENT_TYPE: &str = "m.rtc.member";
 
 /// Which event type to send for a sticky membership. Both names can be read.
+///
+/// The default is [`EventType::Stable`]: matrix-js-sdk 45.3 and later, and
+/// with it Element Web 1.12.37 and later and Element Call 0.30 and later
+/// (also inside Element X), read and send sticky memberships only under
+/// `m.rtc.member`. Older versions read only `org.matrix.msc4143.rtc.member`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventType {
     /// `org.matrix.msc4143.rtc.member`, the original MSC4143 name.
-    #[default]
     Msc4143,
     /// `m.rtc.member`.
+    #[default]
     Stable,
 }
 

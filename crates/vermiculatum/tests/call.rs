@@ -64,6 +64,8 @@ struct World {
     room_events: RefCell<Vec<(String, Value)>>,
     /// Whether the homeserver has sticky events.
     sticky_events: Cell<bool>,
+    /// The type our sticky membership events must have, and that everyone's
+    /// are given here.
     expected_sticky_type: &'static str,
     /// The sticky membership events of the room, as they were sent.
     sticky: RefCell<Vec<StickyEvent>>,
@@ -83,7 +85,8 @@ impl World {
             stable_key_messages: RefCell::default(),
             room_events: RefCell::default(),
             sticky_events: Cell::new(true),
-            expected_sticky_type: "org.matrix.msc4143.rtc.member",
+            // What a call sends by default.
+            expected_sticky_type: "m.rtc.member",
             sticky: RefCell::default(),
         }
     }
@@ -1185,59 +1188,82 @@ fn joins_and_leaves_with_sticky_events() {
     let last = world.sticky.borrow().last().cloned().unwrap();
     assert_eq!(last.content["member"]["membership"], "leave");
     assert_eq!(last.content["sticky_key"], handle.member_id());
+    // By default under the stable names, which World checks for the type.
+    assert_eq!(last.content["slot_id"], "m.call#room");
 }
 
 #[test]
-fn stable_sticky_membership_keeps_its_event_type_through_renewal_and_leave() {
-    for delayed in [false, true] {
-        let world = World {
-            expected_sticky_type: "m.rtc.member",
-            ..World::new()
-        };
-        world.delayed_events.set(delayed);
-        let config = Config {
-            membership: Format::Sticky,
-            sticky_event_type: sticky::EventType::Stable,
-            notify: Some(vermiculatum::notification::Kind::Ring),
-            ..Config::default()
-        };
-        let (handle, _events, call) = call::start(
-            &world,
-            &world,
-            ROOM.to_owned(),
-            Slot::room_call(),
-            false,
-            config,
-        );
-        let mut call = pin!(call);
-        assert!(pass(&world, &mut call, sticky::MAX_STICKY_MS).is_none());
-        assert_eq!(world.sticky_members().len(), 1);
-        assert_eq!(world.delayed_leave.borrow().is_some(), delayed);
-
-        if delayed {
-            // Stop polling the client and let the scheduled leave fire.
-            let fires_at = world.delayed_leave.borrow().as_ref().unwrap().fires_at;
-            world.now.set(fires_at);
-            world.tick();
-        } else {
-            handle.leave();
-            assert!(matches!(pass(&world, &mut call, 1_000), Some(Ok(()))));
+fn sticky_membership_keeps_its_event_type_through_renewal_and_leave() {
+    let names = [
+        (sticky::EventType::Stable, "m.rtc.member", "m.call#room"),
+        (
+            sticky::EventType::Msc4143,
+            "org.matrix.msc4143.rtc.member",
+            "m.call#ROOM",
+        ),
+    ];
+    for (event_type, expected_sticky_type, slot_id) in names {
+        for delayed in [false, true] {
+            sends_one_event_type(event_type, expected_sticky_type, slot_id, delayed);
         }
-        assert_eq!(world.sticky_members(), []);
-        let events = world.sticky.borrow();
-        let [join, renew, leave] = &events[..] else {
-            panic!("expected a join, a renewal, and a leave");
-        };
-        assert_eq!(join.content["member"]["membership"], "join");
-        assert_eq!(join.content["slot_id"], "m.call#room");
-        assert_eq!(join.content, renew.content);
-        assert_eq!(leave.content["member"]["membership"], "leave");
-        assert_eq!(leave.content["slot_id"], "m.call#room");
-        assert_eq!(leave.content["sticky_key"], handle.member_id());
-        let notices = world.room_events.borrow();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].1["slot_id"], "m.call#room");
     }
+}
+
+/// Joins, renews and leaves in sticky events of `event_type`, by the leave
+/// the homeserver was given if `delayed`, and checks the names on the wire.
+fn sends_one_event_type(
+    event_type: sticky::EventType,
+    expected_sticky_type: &'static str,
+    slot_id: &str,
+    delayed: bool,
+) {
+    let world = World {
+        expected_sticky_type,
+        ..World::new()
+    };
+    world.delayed_events.set(delayed);
+    let config = Config {
+        membership: Format::Sticky,
+        sticky_event_type: event_type,
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let (handle, _events, call) = call::start(
+        &world,
+        &world,
+        ROOM.to_owned(),
+        Slot::room_call(),
+        false,
+        config,
+    );
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, sticky::MAX_STICKY_MS).is_none());
+    assert_eq!(world.sticky_members().len(), 1);
+    assert_eq!(world.delayed_leave.borrow().is_some(), delayed);
+
+    if delayed {
+        // Stop polling the client and let the scheduled leave fire.
+        let fires_at = world.delayed_leave.borrow().as_ref().unwrap().fires_at;
+        world.now.set(fires_at);
+        world.tick();
+    } else {
+        handle.leave();
+        assert!(matches!(pass(&world, &mut call, 1_000), Some(Ok(()))));
+    }
+    assert_eq!(world.sticky_members(), []);
+    let events = world.sticky.borrow();
+    let [join, renew, leave] = &events[..] else {
+        panic!("expected a join, a renewal, and a leave");
+    };
+    assert_eq!(join.content["member"]["membership"], "join");
+    assert_eq!(join.content["slot_id"], slot_id);
+    assert_eq!(join.content, renew.content);
+    assert_eq!(leave.content["member"]["membership"], "leave");
+    assert_eq!(leave.content["slot_id"], slot_id);
+    assert_eq!(leave.content["sticky_key"], handle.member_id());
+    let notices = world.room_events.borrow();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].1["slot_id"], slot_id);
 }
 
 #[test]

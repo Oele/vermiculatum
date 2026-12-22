@@ -154,8 +154,10 @@ the identities its device may have on an SFU, of which the SFU shows one.
 
 The default membership uses room state. To send sticky events on a homeserver
 that supports them, set `config.membership = vermiculatum_matrix_sdk::Format::Sticky`.
-This uses `org.matrix.msc4143.rtc.member` by default. To send `m.rtc.member`,
-also set `config.sticky_event_type = vermiculatum_matrix_sdk::StickyEventType::Stable`.
+This uses `m.rtc.member` by default, the only name that matrix-js-sdk 45.3 and
+later (Element Web 1.12.37 and later, Element Call 0.30 and later) reads and
+sends. For clients that read only the older `org.matrix.msc4143.rtc.member`,
+set `config.sticky_event_type = vermiculatum_matrix_sdk::StickyEventType::Msc4143`.
 The call uses that name for joining, renewing and leaving, including the
 leave scheduled on the homeserver. Pass `Slot::room_call()` to `join`.
 In stable mode it sends `m.call#room` for the room call. Participants using

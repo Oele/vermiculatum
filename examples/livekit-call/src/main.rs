@@ -8,8 +8,9 @@
 //! `CAMERA` set to a video device (`/dev/video0`) it publishes that instead
 //! of the test picture, and with `MICROPHONE` set to a PulseAudio source or an
 //! ALSA device (`hw:1`) it publishes that too; both are read through `ffmpeg`. With
-//! `STICKY` set its membership goes out as sticky events, and with `KEYS`
-//! set it encrypts its media in a room that is not encrypted too.
+//! `STICKY` set its membership goes out as sticky events, as `m.rtc.member`
+//! or, with `STICKY_TYPE=msc4143`, as `org.matrix.msc4143.rtc.member`. With
+//! `KEYS` set it encrypts its media in a room that is not encrypted too.
 
 #![recursion_limit = "256"]
 
@@ -102,6 +103,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
+    }
+    // For clients that read only the name sticky memberships had before.
+    if env::var("STICKY_TYPE").is_ok_and(|name| name == "msc4143") {
+        config.sticky_event_type = vermiculatum_matrix_sdk::StickyEventType::Msc4143;
     }
     let join = vermiculatum_matrix_sdk::join(&matrix_room, Slot::room_call(), Some(config));
     let mut call = Box::pin(join).await?;
