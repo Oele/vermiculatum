@@ -1188,14 +1188,15 @@ fn joins_and_leaves_with_sticky_events() {
     let last = world.sticky.borrow().last().cloned().unwrap();
     assert_eq!(last.content["member"]["membership"], "leave");
     assert_eq!(last.content["sticky_key"], handle.member_id());
-    // By default under the stable names, which World checks for the type.
-    assert_eq!(last.content["slot_id"], "m.call#room");
+    // By default under the stable name, which World checks, and with the
+    // room call spelled as matrix-js-sdk spells it.
+    assert_eq!(last.content["slot_id"], "m.call#ROOM");
 }
 
 #[test]
 fn sticky_membership_keeps_its_event_type_through_renewal_and_leave() {
     let names = [
-        (sticky::EventType::Stable, "m.rtc.member", "m.call#room"),
+        (sticky::EventType::Stable, "m.rtc.member", "m.call#ROOM"),
         (
             sticky::EventType::Msc4143,
             "org.matrix.msc4143.rtc.member",

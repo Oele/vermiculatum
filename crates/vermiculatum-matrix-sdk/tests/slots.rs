@@ -67,7 +67,7 @@ async fn next_event(call: &mut Call) -> Event {
 }
 
 #[tokio::test]
-async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
+async fn stable_call_uses_open_uppercase_slot_for_sync_and_its_sfu_token() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/_matrix/client/versions"))
@@ -93,7 +93,7 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v1/rtc/livekit/get_token"))
         .and(body_partial_json(
-            json!({"room_id": ROOM, "slot_id": "m.call#room"}),
+            json!({"room_id": ROOM, "slot_id": "m.call#ROOM"}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"jwt": "room-token"})))
         .expect(1)
@@ -111,8 +111,8 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
         ),
         state_event("$me", "m.room.member", user, &json!({"membership": "join"})),
         state_event("$bob", "m.room.member", BOB, &json!({"membership": "join"})),
-        slot_event("$open", "m.call#room", "open"),
-        slot_event("$stale", "m.call#ROOM", "closed"),
+        slot_event("$open", "m.call#ROOM", "open"),
+        slot_event("$stale", "m.call#room", "closed"),
     ];
     sync_room(&server, &client, "one", initial, vec![]).await;
     let room = client.get_room(room_id!("!room:example.org")).unwrap();
@@ -129,7 +129,7 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
     loop {
         match next_event(&mut call).await {
             Event::Status(Status::Joined) => break,
-            Event::SlotClosed => panic!("the stale uppercase state closed the call at join"),
+            Event::SlotClosed => panic!("the stale lowercase state closed the call at join"),
             _ => {}
         }
     }
@@ -140,7 +140,7 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
         &client,
         "two",
         vec![],
-        vec![slot_event("$stale2", "m.call#ROOM", "closed")],
+        vec![slot_event("$stale2", "m.call#room", "closed")],
     )
     .await;
     // A membership arriving after the alias update is still delivered to this call.
@@ -157,7 +157,7 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
     loop {
         match next_event(&mut call).await {
             Event::Members(members) if members.iter().any(|member| member.user_id == BOB) => break,
-            Event::SlotClosed => panic!("the updated uppercase state closed the call"),
+            Event::SlotClosed => panic!("the updated lowercase state closed the call"),
             _ => {}
         }
     }
@@ -167,7 +167,7 @@ async fn stable_call_uses_open_lowercase_slot_for_sync_and_its_sfu_token() {
         &client,
         "four",
         vec![],
-        vec![slot_event("$closed", "m.call#room", "closed")],
+        vec![slot_event("$closed", "m.call#ROOM", "closed")],
     )
     .await;
     while !matches!(next_event(&mut call).await, Event::SlotClosed) {}

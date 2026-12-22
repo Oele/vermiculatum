@@ -61,19 +61,15 @@ pub struct Config {
 
 impl Config {
     /// The spelling of a slot to use in outgoing sticky memberships, call
-    /// notifications, slot state keys and RTC token requests. For the default
-    /// room call, stable sticky events use `m.call#room` as in MSC4196.
+    /// notifications, slot state keys and RTC token requests. This is the
+    /// slot itself, so the room call goes out as `m.call#ROOM` under both
+    /// event types. MSC4196 spells it `m.call#room`, which is read too, but
+    /// matrix-js-sdk (through 45.4, in Element Web 1.12.38 and Element Call
+    /// 0.30) sends `m.call#ROOM` and ignores a member of any other slot ID.
     /// Keep passing the original logical slot to [`start`], since classic
     /// membership and key exchanges identify that call with an empty ID.
     pub fn wire_slot(&self, slot: &Slot) -> Slot {
-        let mut wire = slot.clone();
-        if self.membership == Format::Sticky
-            && self.sticky_event_type == sticky::EventType::Stable
-            && slot.is_room_call()
-        {
-            wire.id.push_str("room");
-        }
-        wire
+        slot.clone()
     }
 }
 

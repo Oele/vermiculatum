@@ -160,8 +160,9 @@ sends. For clients that read only the older `org.matrix.msc4143.rtc.member`,
 set `config.sticky_event_type = vermiculatum_matrix_sdk::StickyEventType::Msc4143`.
 The call uses that name for joining, renewing and leaving, including the
 leave scheduled on the homeserver. Pass `Slot::room_call()` to `join`.
-In stable mode it sends `m.call#room` for the room call. Participants using
-the older `m.call#ROOM` appear in the same list. Other slot IDs remain
+The room call goes out as `m.call#ROOM` under both names, as matrix-js-sdk
+sends it and the only spelling it accepts. Participants using MSC4196's
+`m.call#room` appear in the same list. Other slot IDs remain
 case-sensitive. A sticky membership has a random ID, available through
 `call.member_id()`.
 
