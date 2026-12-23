@@ -245,3 +245,30 @@ async fn stable_rtc_without_sticky_events_does_not_advertise_sticky_memberships(
     }))
     .await;
 }
+
+#[tokio::test]
+async fn an_ordinary_event_that_failed_can_go_out_again_as_the_same_transaction() {
+    let server = MockServer::start().await;
+    let client = joined_client(&server, json!({})).await;
+    let sent_to = || path_regex(r"/rooms/[^/]+/send/org\.example\.event/transaction$");
+    // What a proxy says while the homeserver behind it restarts.
+    Mock::given(method("PUT"))
+        .and(sent_to())
+        .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(sent_to())
+        .and(body_json(json!({ "a": 1 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$sent" })))
+        .with_priority(10)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let send =
+        || client.send_room_event(ROOM, "org.example.event", json!({ "a": 1 }), "transaction");
+    assert_eq!(send().await.unwrap_err().kind(), ErrorKind::Transient);
+    assert_eq!(send().await.unwrap(), "$sent");
+}

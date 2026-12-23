@@ -491,11 +491,13 @@ impl MatrixClient for SdkClient {
         room_id: &str,
         event_type: &str,
         content: Value,
+        transaction_id: &str,
     ) -> Result<String, Error> {
         // As with state events, when to try again is for the caller.
         let response = self
             .room(room_id)?
             .send_raw(event_type, content)
+            .with_transaction_id(transaction_id.into())
             .with_request_config(RequestConfig::new().disable_retry())
             .await?;
         Ok(response.response.event_id.to_string())

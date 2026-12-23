@@ -29,12 +29,14 @@ pub trait MatrixClient {
     ) -> impl Future<Output = Result<String, Self::Error>>;
 
     /// Sends an ordinary event to a room, encrypted if the room is, and
-    /// returns its event ID.
+    /// returns its event ID. A request made again under the same transaction
+    /// ID must not send a second event.
     fn send_room_event(
         &self,
         room_id: &str,
         event_type: &str,
         content: Value,
+        transaction_id: &str,
     ) -> impl Future<Output = Result<String, Self::Error>>;
 
     /// Sends an ordinary event to a room that stays sticky for

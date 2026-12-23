@@ -47,6 +47,17 @@ struct DelayedLeave {
     sticky: Option<Value>,
 }
 
+/// What becomes of a request to send an ordinary event.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The event is sent.
+    Sent,
+    /// It is refused.
+    Refused(ErrorKind),
+    /// The event is sent, but the answer never comes.
+    Lost,
+}
+
 /// The clock, and the homeserver as far as it concerns our device.
 struct World {
     now: Cell<u64>,
@@ -62,6 +73,13 @@ struct World {
     /// The key messages under the name MSC4143 gives them.
     stable_key_messages: RefCell<Vec<(Vec<Device>, Value)>>,
     room_events: RefCell<Vec<(String, Value)>>,
+    /// How ordinary events are answered while the rest works.
+    room_event_answer: Cell<Answer>,
+    /// When each request to send an ordinary event came, and its
+    /// transaction ID.
+    room_event_requests: RefCell<Vec<(u64, String)>>,
+    /// The transaction IDs of the ordinary events that were sent.
+    transactions: RefCell<Vec<String>>,
     /// Whether the homeserver has sticky events.
     sticky_events: Cell<bool>,
     /// The type our sticky membership events must have, and that everyone's
@@ -84,6 +102,9 @@ impl World {
             key_messages: RefCell::default(),
             stable_key_messages: RefCell::default(),
             room_events: RefCell::default(),
+            room_event_answer: Cell::new(Answer::Sent),
+            room_event_requests: RefCell::default(),
+            transactions: RefCell::default(),
             sticky_events: Cell::new(true),
             // What a call sends by default.
             expected_sticky_type: "m.rtc.member",
@@ -259,13 +280,32 @@ impl MatrixClient for &World {
         room_id: &str,
         event_type: &str,
         content: Value,
+        transaction_id: &str,
     ) -> impl Future<Output = Result<String, Refused>> {
         assert_eq!(room_id, ROOM);
-        ready(self.request().map(|()| {
-            let mut room_events = self.room_events.borrow_mut();
-            room_events.push((event_type.to_owned(), content));
-            "$sent".to_owned()
-        }))
+        let mut requests = self.room_event_requests.borrow_mut();
+        // The homeserver sends one event for a transaction ID, but only
+        // knows those of requests that it carried out.
+        let answer = self.room_event_answer.get();
+        let sent = self.request().and_then(|()| match answer {
+            Answer::Refused(kind) => Err(Refused(kind)),
+            Answer::Sent | Answer::Lost => {
+                let mut transactions = self.transactions.borrow_mut();
+                if !transactions.iter().any(|known| known == transaction_id) {
+                    transactions.push(transaction_id.to_owned());
+                    let mut room_events = self.room_events.borrow_mut();
+                    room_events.push((event_type.to_owned(), content));
+                }
+                Ok("$sent".to_owned())
+            }
+        });
+        requests.push((self.now.get(), transaction_id.to_owned()));
+        async move {
+            if matches!(answer, Answer::Lost) {
+                std::future::pending::<()>().await;
+            }
+            sent
+        }
     }
 
     fn livekit_token(
@@ -914,6 +954,159 @@ fn rings_after_a_while_when_what_it_cannot_read_stays_so() {
     assert_eq!(world.room_events.borrow().len(), 1);
     assert!(pass(&world, &mut call, 60_000).is_none());
     assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+/// Starts a call that rings the room, and lets it get as far as telling the
+/// room, which the homeserver answers with `answer`.
+fn start_ringing_into(
+    world: &World,
+    answer: Answer,
+) -> (
+    Handle,
+    impl Future<Output = Result<(), call::Error<Refused>>>,
+) {
+    world.room_event_answer.set(answer);
+    let config = Config {
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let slot = Slot::room_call();
+    let (handle, _events, call) = call::start(world, world, ROOM.to_owned(), slot, false, config);
+    (handle, call)
+}
+
+/// Lets the call join and see itself in the room, so that it rings.
+/// Returns when it first tried to.
+fn until_it_rings(
+    world: &World,
+    handle: &Handle,
+    call: &mut Pin<&mut impl Future<Output = Result<(), call::Error<Refused>>>>,
+) -> u64 {
+    assert!(pass(world, call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(world, call, 0).is_none());
+    let requests = world.room_event_requests.borrow();
+    let [(at, _)] = &requests[..] else {
+        panic!("expected one request, got {requests:?}");
+    };
+    *at
+}
+
+#[test]
+fn rings_after_all_when_the_homeserver_was_away_for_a_moment() {
+    let world = World::new();
+    let (handle, call) = start_ringing_into(&world, Answer::Refused(ErrorKind::Transient));
+    let mut call = pin!(call);
+    let first = until_it_rings(&world, &handle, &mut call);
+    assert!(pass(&world, &mut call, 4_000).is_none());
+    assert!(world.room_events.borrow().is_empty());
+
+    world.room_event_answer.set(Answer::Sent);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    let requests = world.room_event_requests.borrow();
+    let at: Vec<u64> = requests.iter().map(|(at, _)| at - first).collect();
+    assert_eq!(at, [0, 3_000, 6_000]);
+    let room_events = world.room_events.borrow();
+    let [(_, content)] = &room_events[..] else {
+        panic!("expected one event, got {room_events:?}");
+    };
+    // It rings no longer than it would have, whichever clock the receiving
+    // client goes by.
+    assert_eq!(content["sender_ts"], first + 6_000);
+    assert_eq!(content["lifetime"], 90_000 - 6_000);
+}
+
+#[test]
+fn rings_once_when_the_answer_is_lost() {
+    let world = World::new();
+    let (handle, call) = start_ringing_into(&world, Answer::Lost);
+    let mut call = pin!(call);
+    let first = until_it_rings(&world, &handle, &mut call);
+    assert!(pass(&world, &mut call, 20_000).is_none());
+    world.room_event_answer.set(Answer::Sent);
+    assert!(pass(&world, &mut call, 90_000).is_none());
+
+    let requests = world.room_event_requests.borrow();
+    let [(_, one), (again_at, again)] = &requests[..] else {
+        panic!("expected two requests, got {requests:?}");
+    };
+    assert_eq!(one, again);
+    assert_eq!(*again_at, first + 23_000);
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+#[test]
+fn waits_with_ringing_again_as_long_as_the_homeserver_asks() {
+    let world = World::new();
+    let limited = ErrorKind::RateLimited {
+        retry_after_ms: Some(10_000),
+    };
+    let (handle, call) = start_ringing_into(&world, Answer::Refused(limited));
+    let mut call = pin!(call);
+    until_it_rings(&world, &handle, &mut call);
+    world.room_event_answer.set(Answer::Sent);
+    assert!(pass(&world, &mut call, 9_999).is_none());
+    assert!(world.room_events.borrow().is_empty());
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+#[test]
+fn does_not_ring_again_after_a_refusal_that_will_stand() {
+    let world = World::new();
+    let (handle, call) = start_ringing_into(&world, Answer::Refused(ErrorKind::Permanent));
+    let mut call = pin!(call);
+    until_it_rings(&world, &handle, &mut call);
+    world.room_event_answer.set(Answer::Sent);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(world.room_event_requests.borrow().len(), 1);
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
+fn stops_ringing_again_once_the_ring_would_be_over() {
+    let world = World::new();
+    let (handle, call) = start_ringing_into(&world, Answer::Refused(ErrorKind::Transient));
+    let mut call = pin!(call);
+    let first = until_it_rings(&world, &handle, &mut call);
+    assert!(pass(&world, &mut call, 89_999).is_none());
+    world.room_event_answer.set(Answer::Sent);
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    let last = world.room_event_requests.borrow().last().unwrap().0;
+    assert_eq!(last, first + 87_000);
+    assert!(world.room_events.borrow().is_empty());
+}
+
+#[test]
+fn does_not_ring_again_when_someone_joined_meanwhile() {
+    let world = World::new();
+    let (handle, call) = start_ringing_into(&world, Answer::Refused(ErrorKind::Transient));
+    let mut call = pin!(call);
+    until_it_rings(&world, &handle, &mut call);
+    let them = other("@them:example.com", "THEIRS", world.now.get());
+    handle.room_state(world.room_state(std::slice::from_ref(&them)));
+    world.room_event_answer.set(Answer::Sent);
+    assert!(pass(&world, &mut call, 10_000).is_none());
+    // Not even when they leave us alone in it.
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    assert_eq!(world.room_event_requests.borrow().len(), 1);
+}
+
+#[test]
+fn does_not_ring_again_after_leaving() {
+    let world = World::new();
+    let (handle, call) = start_ringing_into(&world, Answer::Refused(ErrorKind::Transient));
+    let mut call = pin!(call);
+    until_it_rings(&world, &handle, &mut call);
+    // The leave does not get through at first either.
+    world.reachable.set(false);
+    handle.leave();
+    assert!(pass(&world, &mut call, 4_000).is_none());
+    world.room_event_answer.set(Answer::Sent);
+    world.reachable.set(true);
+    assert!(matches!(pass(&world, &mut call, 60_000), Some(Ok(()))));
+    assert_eq!(world.room_event_requests.borrow().len(), 1);
 }
 
 /// Starts a call in sticky events that rings the room if it is the first.

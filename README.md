@@ -90,6 +90,11 @@ before the call started is what is left of an earlier call in the room, which
 the client may learn of in pieces, such as a join it kept and a leave that
 sync brings later. An older membership of our own device never counts.
 
+When telling the room fails for the moment, such as while the homeserver
+restarts, it is tried again on the same terms: while we are in the call, with
+nobody else there. That goes on for the minute and a half that the first
+attempt would have rung, and a later one rings only for what is left of it.
+
 ## Use
 
 With matrix-rust-sdk, pass a joined room from a client that is already syncing.

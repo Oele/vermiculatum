@@ -372,9 +372,56 @@ struct Announcement {
     since_ms: u64,
     /// Those we saw in the call besides us while waiting to tell the room.
     others: Vec<Other>,
+    /// The same for each attempt, so that one whose answer got lost does
+    /// not have the room told twice.
+    transaction_id: String,
+    /// When the first attempt was made.
+    first_tried_ms: Option<u64>,
+    /// Whether an attempt is being made now.
+    sending: bool,
+    /// When to make the next attempt, after one that failed.
+    retry_at: Option<u64>,
+    /// How long to wait after a failed attempt, unless the homeserver says.
+    retry_ms: u64,
 }
 
 impl Announcement {
+    fn new(kind: notification::Kind, upkeep: &upkeep::Config, now_ms: u64) -> Self {
+        Self {
+            kind,
+            intent: upkeep.intent.clone(),
+            hold_until: None,
+            since_ms: now_ms,
+            others: Vec::new(),
+            transaction_id: sticky::new_member_id(),
+            first_tried_ms: None,
+            sending: false,
+            retry_at: None,
+            retry_ms: upkeep.retry_ms,
+        }
+    }
+
+    /// When to look at it again, if that is a matter of time.
+    fn wake_at(&self, now_ms: u64) -> Option<u64> {
+        [self.hold_until, self.retry_at]
+            .into_iter()
+            .flatten()
+            .filter(|&at| at > now_ms)
+            .min()
+    }
+
+    /// Takes in that an attempt failed. Returns whether to make another.
+    fn failed(&mut self, now_ms: u64, kind: ErrorKind) -> bool {
+        let wait_ms = match kind {
+            ErrorKind::RateLimited { retry_after_ms } => retry_after_ms.unwrap_or(self.retry_ms),
+            ErrorKind::Transient => self.retry_ms,
+            _ => return false,
+        };
+        self.sending = false;
+        self.retry_at = Some(now_ms.saturating_add(wait_ms));
+        true
+    }
+
     /// Takes in who else is in the call now. Returns whether any of them
     /// turned out to be in it with us: one who is gone and whose
     /// membership ended at the start of ours or after, or whose end we do
@@ -506,13 +553,10 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 identities,
             )
         });
-        let announcement = config.notify.map(|kind| Announcement {
-            kind,
-            intent: config.upkeep.intent.clone(),
-            hold_until: None,
-            since_ms: self.runtime.now_ms(),
-            others: Vec::new(),
-        });
+        let now_ms = self.runtime.now_ms();
+        let announcement = config
+            .notify
+            .map(|kind| Announcement::new(kind, &config.upkeep, now_ms));
         let (user_id, device_id) = (own.user_id.clone(), own.device_id.clone());
         let upkeep = match config.membership {
             Format::RoomState => {
@@ -580,13 +624,13 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
             let content =
                 self.announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
-            if let Some(content) = content {
-                notification_request.set(self.notify(content).fuse());
+            if let Some((content, transaction_id)) = content {
+                notification_request.set(self.notify(content, transaction_id).fuse());
             }
-            let held = announcement.as_ref().and_then(|a| a.hold_until);
+            let held = announcement.as_ref().and_then(|a| a.wake_at(now_ms));
             let mut wake_at = members.iter().map(|member| member.expires_ts).min();
             let mut wake_by = |at: Option<u64>| wake_at = wake_at.min(at).or(wake_at).or(at);
-            wake_by(held.filter(|&at| at > now_ms));
+            wake_by(held);
 
             match upkeep.poll(now_ms) {
                 upkeep::Poll::Request(request) => {
@@ -635,7 +679,16 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                         keys.sent(self.runtime.now_ms(), undelivered.as_deref());
                     }
                 }
-                () = notification_request => {}
+                outcome = notification_request => {
+                    let now_ms = self.runtime.now_ms();
+                    let again = match (outcome, &mut announcement) {
+                        (Err(kind), Some(waiting)) => waiting.failed(now_ms, kind),
+                        _ => false,
+                    };
+                    if !again {
+                        announcement = None;
+                    }
+                }
                 input = inputs.next() => {
                     self.input(input, &mut seen, &mut upkeep, keys.as_mut());
                 }
@@ -740,6 +793,11 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
     /// which may be others, it waits for them a while; and once their
     /// sender sends another event after we started, such as a leave, they
     /// were others.
+    ///
+    /// An attempt that fails for the moment is made again on the same terms,
+    /// for as long as the notification would have been good had the first
+    /// one got through, and it is good for no longer than that. With the
+    /// notification comes the transaction ID to send it under.
     fn announcement(
         &self,
         announcement: &mut Option<Announcement>,
@@ -748,7 +806,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         upkeep: &Upkeep,
         seen: &Seen,
         now_ms: u64,
-    ) -> Option<Notification> {
+    ) -> Option<(Notification, String)> {
         let waiting = announcement.as_mut()?;
         let since_ms = waiting.since_ms;
         let (user_id, device_id) = (self.client.user_id(), self.client.device_id());
@@ -766,7 +824,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             *announcement = None;
             return None;
         }
-        if !waiting.others.is_empty() {
+        if waiting.sending || !waiting.others.is_empty() {
             return None;
         }
         let ours = ours.filter(|_| upkeep.is_joined())?;
@@ -779,14 +837,32 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 return None;
             }
         }
-        let Announcement { kind, intent, .. } = announcement.take()?;
-        Some(Notification::new(
-            upkeep.wire_slot(),
-            kind,
-            intent,
-            &ours.event_id,
-            now_ms,
-        ))
+        if waiting.retry_at.is_some_and(|at| now_ms < at) {
+            return None;
+        }
+        let first_tried_ms = *waiting.first_tried_ms.get_or_insert(now_ms);
+        let lifetime =
+            notification::DEFAULT_LIFETIME_MS.saturating_sub(now_ms.saturating_sub(first_tried_ms));
+        if lifetime == 0 {
+            warn!("could not tell the room about the call in time");
+            *announcement = None;
+            return None;
+        }
+        waiting.sending = true;
+        // The time is that of this attempt and the lifetime what is left:
+        // a receiver may not go by a time that is well before the
+        // homeserver's.
+        let notification = Notification {
+            lifetime,
+            ..Notification::new(
+                upkeep.wire_slot(),
+                waiting.kind,
+                waiting.intent.clone(),
+                &ours.event_id,
+                now_ms,
+            )
+        };
+        Some((notification, waiting.transaction_id.clone()))
     }
 
     /// Hands the application the keys that are ready. Returns the key
@@ -816,14 +892,32 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         let _ = self.events.unbounded_send(event);
     }
 
-    async fn notify(&self, notification: Notification) {
+    /// Tells the room about the call. No answer in time counts as a failure
+    /// worth trying again.
+    async fn notify(
+        &self,
+        notification: Notification,
+        transaction_id: String,
+    ) -> Result<(), ErrorKind> {
         let content = serde_json::to_value(notification).expect("a notification is plain JSON");
-        let sent = self
-            .client
-            .send_room_event(&self.room_id, notification::EVENT_TYPE, content)
-            .await;
-        if let Err(error) = sent {
-            warn!(%error, "could not tell the room about the call");
+        let event_type = notification::EVENT_TYPE;
+        let answer =
+            pin!(
+                self.client
+                    .send_room_event(&self.room_id, event_type, content, &transaction_id)
+            );
+        let timeout = pin!(self.runtime.sleep(self.request_timeout_ms));
+        match select(answer, timeout).await {
+            Either::Left((Ok(_), _)) => Ok(()),
+            Either::Left((Err(error), _)) => {
+                let kind = error.kind();
+                warn!(%error, ?kind, "could not tell the room about the call");
+                Err(kind)
+            }
+            Either::Right(((), _)) => {
+                warn!("no answer in time to telling the room about the call");
+                Err(ErrorKind::Transient)
+            }
         }
     }
 
