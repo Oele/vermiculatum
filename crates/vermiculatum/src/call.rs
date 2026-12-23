@@ -38,7 +38,9 @@ pub trait Runtime {
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     /// The transports to publish on. When empty, the ones the homeserver
-    /// offers are used.
+    /// offers are used. To keep out some of what it offers, such as an SFU
+    /// without TLS, filter that offer yourself and do not join when nothing
+    /// is left: an empty list here gets the whole offer back.
     pub transports: Vec<Transport>,
     /// The format to send our membership in. Those of the others are read
     /// in both, whichever this is.
