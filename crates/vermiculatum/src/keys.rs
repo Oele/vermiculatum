@@ -55,7 +55,11 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
 const MAX_RETRY_MS: u64 = 60_000;
 
 /// How many keys to hold on to for members we have not seen join yet.
-const MAX_UNMATCHED: usize = 128;
+const MAX_UNMATCHED: usize = 256;
+
+/// How many of those may be of one user. Anyone can send us keys, so none
+/// may take the room of others.
+const MAX_UNMATCHED_OF_USER: usize = 16;
 
 /// How to hand out keys.
 #[derive(Clone, Debug)]
@@ -356,14 +360,37 @@ impl KeyManager {
             delivered: false,
         });
         self.deliver();
-        // A key that comes before the membership it belongs to is kept, but
-        // not without bound.
-        let unmatched = self.received.iter().filter(|key| !key.delivered).count();
-        if unmatched > MAX_UNMATCHED {
-            let oldest = self.received.iter().position(|key| !key.delivered);
-            self.received
-                .remove(oldest.expect("there are unmatched keys"));
+        self.drop_surplus(sender);
+    }
+
+    /// Makes room after `sender` sent a key. A key that comes before the
+    /// membership it belongs to is kept, but not without bound: what goes is
+    /// the oldest of whoever has the most waiting.
+    fn drop_surplus(&mut self, sender: &str) {
+        let mut waiting: Vec<(&str, usize)> = Vec::new();
+        for key in self.received.iter().filter(|key| !key.delivered) {
+            match waiting.iter_mut().find(|(user, _)| *user == key.user_id) {
+                Some((_, count)) => *count += 1,
+                None => waiting.push((&key.user_id, 1)),
+            }
         }
+        let of_sender = waiting.iter().find(|(user, _)| *user == sender);
+        let total: usize = waiting.iter().map(|(_, count)| count).sum();
+        let user = if of_sender.is_some_and(|(_, count)| *count > MAX_UNMATCHED_OF_USER) {
+            sender
+        } else if total > MAX_UNMATCHED {
+            let most = waiting.iter().map(|(_, count)| *count).max();
+            let first = waiting.iter().find(|(_, count)| Some(*count) == most);
+            first.expect("there are unmatched keys").0
+        } else {
+            return;
+        };
+        let oldest = self
+            .received
+            .iter()
+            .position(|key| !key.delivered && key.user_id == user);
+        self.received
+            .remove(oldest.expect("the user has unmatched keys"));
     }
 
     /// Queues the received keys whose member we know for the media layer.
@@ -1166,5 +1193,62 @@ mod tests {
         // The device it claims will do when the client cannot tell.
         manager.receive_stable("@b:x", None, &good);
         assert!(matches!(manager.poll(0), Poll::Key(_)));
+    }
+
+    /// A manager in a call without others, that was sent these keys: each of
+    /// a user, for a membership of theirs that is not there yet.
+    fn sent_early<'a>(keys: impl IntoIterator<Item = (&'a str, &'a str)>) -> KeyManager {
+        let own = Device {
+            user_id: "@me:x".to_owned(),
+            device_id: "ME".to_owned(),
+        };
+        let slot = Slot::room_call();
+        let mut manager = KeyManager::new(
+            Config::default(),
+            "!r:x",
+            slot,
+            own,
+            "me".to_owned(),
+            vec![],
+        );
+        for (user, member_id) in keys {
+            let content = json!({
+                "room_id": "!r:x",
+                "member_id": member_id,
+                "media_key": { "index": 0, "key": "c2VjcmV0" },
+                "member": { "claimed_device_id": "DEV" },
+            });
+            manager.receive(user, Some("DEV"), &content);
+        }
+        manager
+    }
+
+    fn hears(mut manager: KeyManager, user: &str, member_id: &str) -> bool {
+        manager.set_memberships(&[sticky_member(user, "DEV", 1_000, member_id)]);
+        !manager.ready.is_empty()
+    }
+
+    #[test]
+    fn nobody_can_push_out_the_early_key_of_another() {
+        let ids: Vec<String> = (0..1_000).map(|n| n.to_string()).collect();
+        let flood = ids.iter().map(|id| ("@eve:elsewhere", &**id));
+        let keys = sent_early([("@bob:x", "bob")].into_iter().chain(flood.clone()));
+        assert_eq!(keys.received.len(), 1 + MAX_UNMATCHED_OF_USER);
+        assert!(hears(keys, "@bob:x", "bob"));
+        // Of one user the last ones stay.
+        assert!(!hears(sent_early(flood.clone()), "@eve:elsewhere", "983"));
+        assert!(hears(sent_early(flood), "@eve:elsewhere", "984"));
+    }
+
+    #[test]
+    fn many_together_push_out_their_own_early_keys_first() {
+        let users: Vec<String> = (0..200).map(|n| format!("@eve{n}:elsewhere")).collect();
+        let ids: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+        let flood = users
+            .iter()
+            .flat_map(|user| ids.iter().map(move |id| (&**user, &**id)));
+        let keys = sent_early([("@bob:x", "bob")].into_iter().chain(flood));
+        assert_eq!(keys.received.len(), MAX_UNMATCHED);
+        assert!(hears(keys, "@bob:x", "bob"));
     }
 }
