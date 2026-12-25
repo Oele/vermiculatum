@@ -65,7 +65,9 @@ What is there:
   member who runs a homeserver of its own. An application that wants to
   show the token to no server but its own can leave out `Call::sfu_of` for
   members whose homeserver it does not trust, and goes without their media
-  where our homeserver has no tokens for their SFU.
+  where our homeserver has no tokens for their SFU. The token is asked for
+  with the service it is for (`net.oele.openid_audience`), so that a
+  homeserver and a service that know this field can turn it away elsewhere.
 
 Only memberships of users who are in the room count. With media keys that
 takes the member list of the room, which joining a call asks for if the

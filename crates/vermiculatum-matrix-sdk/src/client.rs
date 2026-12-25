@@ -341,7 +341,12 @@ impl SdkClient {
             encode(&self.user_id)
         );
         let openid_token = self
-            .request(Method::POST, &path, &[], Some(&json!({})))
+            .request(
+                Method::POST,
+                &path,
+                &[],
+                Some(&livekit::openid_token_request(service_url)),
+            )
             .await?;
         let body = livekit::legacy_token_request(room_id, &self.device_id, &openid_token);
         let url = format!("{}/sfu/get", service_url.trim_end_matches('/'));
@@ -884,6 +889,7 @@ fn encode(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common;
 
     #[test]
     fn only_sticky_event_flags_make_memberships_sticky() {
@@ -1031,6 +1037,40 @@ mod tests {
             ErrorKind::RateLimited {
                 retry_after_ms: Some(u64::MAX)
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_openid_token_is_asked_for_by_the_service_it_is_for() {
+        let server = wiremock::MockServer::start().await;
+        let client = SdkClient::new(common::client(&server).await).unwrap();
+        let service = format!("{}/tokens", server.uri());
+        let token = json!({ "access_token": "for-the-service" });
+        let access = json!({ "url": "wss://sfu.example.org", "jwt": "room-token" });
+        for (path, body, answer) in [
+            (
+                r"/openid/request_token$",
+                json!({ "net.oele.openid_audience": service }),
+                &token,
+            ),
+            (
+                r"^/tokens/sfu/get$",
+                json!({ "room": "!r", "device_id": "DEVICE", "openid_token": token }),
+                &access,
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path_regex(path))
+                .and(wiremock::matchers::body_json(body))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let service = service + "/";
+        assert_eq!(
+            client.legacy_livekit_token(&service, "!r").await.unwrap(),
+            ("wss://sfu.example.org".to_owned(), "room-token".to_owned())
         );
     }
 

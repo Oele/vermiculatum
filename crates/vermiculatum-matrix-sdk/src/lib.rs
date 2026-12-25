@@ -8,6 +8,9 @@
 //! its clock.
 
 mod client;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod in_room;
 
 use std::collections::{BTreeSet, HashMap};

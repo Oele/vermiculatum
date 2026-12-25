@@ -112,14 +112,31 @@ impl TokenRequest {
 /// `sfu/get` under the transport's `livekit_service_url`. The answer has the
 /// `url` of the SFU and the `jwt` that lets us in.
 ///
-/// `openid_token` is what the homeserver's `openid/request_token` gave, by
-/// which the service checks who we are.
+/// `openid_token` is what the homeserver's `openid/request_token` gave (see
+/// [`openid_token_request`]), by which the service checks who we are.
 pub fn legacy_token_request(room_id: &str, device_id: &str, openid_token: &Value) -> Value {
     serde_json::json!({
         "room": room_id,
         "device_id": device_id,
         "openid_token": openid_token,
     })
+}
+
+/// The field that says which token service an OpenID token is for: see
+/// [`openid_token_request`].
+pub const OPENID_AUDIENCE: &str = "net.oele.openid_audience";
+
+/// What to `POST` to the homeserver's `openid/request_token` for a token to
+/// show to the standalone token service at `service_url`.
+///
+/// An OpenID token of Matrix does not say who it is for, so a service that
+/// is shown one can pass for us at another. This says it in a field of our
+/// own, [`OPENID_AUDIENCE`]: the URL of the service, without a slash at the
+/// end. A homeserver that knows the field gives it back in its
+/// `openid/userinfo`, by which a service can turn away a token that was meant
+/// for another. Other homeservers pass over it.
+pub fn openid_token_request(service_url: &str) -> Value {
+    serde_json::json!({ OPENID_AUDIENCE: service_url.trim_end_matches('/') })
 }
 
 /// The standalone token services a homeserver vouches for in its
