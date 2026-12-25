@@ -66,6 +66,10 @@ impl Default for Config {
 /// Delays shorter than this are not worth a delayed leave event.
 const MIN_DELAYED_LEAVE_MS: u64 = 1_000;
 
+/// The least time between a renewal and an early one after it: see
+/// [`Upkeep::renew_early`]. Others decide how often those are asked for.
+const EARLY_RENEWAL_SPACING_MS: u64 = 5_000;
+
 /// A request for the homeserver, about the membership event of our device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -212,6 +216,12 @@ pub struct Upkeep {
     /// Whether to send the membership again at the next chance, before it
     /// is due: see [`Self::renew_early`].
     renew_early: bool,
+    /// When the next early renewal may go out.
+    early_renewal_at: u64,
+    /// When to try a renewal again after one that failed. Apart from
+    /// [`Self::retry_at`], since the delayed leave event has to be kept from
+    /// firing meanwhile.
+    renewal_retry_at: u64,
     /// A join was sent whose outcome we never learnt: the membership may
     /// be in the room without us holding it.
     maybe_joined: bool,
@@ -252,6 +262,8 @@ impl Upkeep {
             delayed: DelayedLeave::Missing,
             held: None,
             renew_early: false,
+            early_renewal_at: 0,
+            renewal_retry_at: 0,
             maybe_joined: false,
             in_flight: None,
             retry_at: 0,
@@ -379,7 +391,8 @@ impl Upkeep {
     /// before it lapses, for someone who may not be able to read it as it
     /// was last sent: an encrypted membership can be read only by the
     /// devices that were in the room when it went out. Only while it is
-    /// held, since a join to come goes out anew anyway.
+    /// held, since a join to come goes out anew anyway. Asked for time and
+    /// again, it goes out once in a few seconds.
     pub fn renew_early(&mut self) {
         if self.held.is_some() {
             self.renew_early = true;
@@ -496,13 +509,19 @@ impl Upkeep {
         // Renewing puts the membership back if the homeserver has ended it
         // meanwhile, so only do it while the delayed leave event is known to
         // be pending.
-        if (now_ms >= renew_at || self.renew_early) && protected {
+        let due_at = if self.renew_early {
+            renew_at.min(self.early_renewal_at)
+        } else {
+            renew_at
+        };
+        let due_at = due_at.max(self.renewal_retry_at);
+        if now_ms >= due_at && protected {
             return Ok((
                 Sent::Renew,
                 self.membership(Some(started), held.periods + 1),
             ));
         }
-        Err(Some(restart_at.map_or(renew_at, |at| at.min(renew_at))))
+        Err(Some(restart_at.map_or(due_at, |at| at.min(due_at))))
     }
 
     fn membership(&self, created_ts: Option<u64>, periods: u64) -> Request {
@@ -577,7 +596,7 @@ impl Upkeep {
                 if self.held.is_some() {
                     // A membership that is already there keeps waiting for
                     // its protection, however long that takes.
-                    self.retry_at = now_ms + self.wait_after(kind);
+                    self.retry_at = now_ms.saturating_add(self.wait_after(kind));
                 } else {
                     // A join goes on without: if the homeserver is out of
                     // reach, the join will find out too.
@@ -645,14 +664,13 @@ impl Upkeep {
                 // Keep at it: only an answer tells whether the membership
                 // is still there. Quickly while there is something to save,
                 // patiently after.
-                self.retry_at = now_ms
-                    + match kind {
-                        ErrorKind::RateLimited {
-                            retry_after_ms: Some(ms),
-                        } => ms,
-                        _ if may_have_fired => self.config.retry_ms,
-                        _ => self.config.retry_ms.min(1_000),
-                    };
+                self.retry_at = now_ms.saturating_add(match kind {
+                    ErrorKind::RateLimited {
+                        retry_after_ms: Some(ms),
+                    } => ms,
+                    _ if may_have_fired => self.config.retry_ms,
+                    _ => self.config.retry_ms.min(1_000),
+                });
             }
         }
     }
@@ -685,6 +703,7 @@ impl Upkeep {
                 self.disconnected = false;
                 self.maybe_joined = false;
                 self.renew_early = false;
+                self.renewal_retry_at = 0;
                 self.held = Some(Held {
                     joined_at: now_ms,
                     sent_at,
@@ -712,6 +731,7 @@ impl Upkeep {
             Ok(response) => {
                 self.retries = 0;
                 self.renew_early = false;
+                self.early_renewal_at = sent_at.saturating_add(EARLY_RENEWAL_SPACING_MS);
                 held.periods += 1;
                 held.sent_at = sent_at;
                 held.event_id = sent_event_id(response).or(held.event_id.take());
@@ -724,7 +744,7 @@ impl Upkeep {
                 if now_ms >= lapses_at {
                     self.held = None;
                 } else {
-                    self.back_off(now_ms, kind);
+                    self.renewal_retry_at = now_ms.saturating_add(self.wait_after(kind));
                 }
             }
             Err(kind) => self.fail(kind),
@@ -773,7 +793,7 @@ impl Upkeep {
             return false;
         }
         self.retries += 1;
-        self.retry_at = now_ms + self.wait_after(kind);
+        self.retry_at = now_ms.saturating_add(self.wait_after(kind));
         true
     }
 
@@ -905,6 +925,80 @@ mod tests {
         assert_eq!(upkeep.poll(50), Poll::Wait(Some(5_040)));
         let held = upkeep.held.as_ref().unwrap();
         assert_eq!(upkeep.lapses_at(held), 30 + sticky::MAX_STICKY_MS);
+    }
+
+    /// Runs a sticky membership for half a minute in which someone new is
+    /// in the call every second, with a homeserver that answers renewals
+    /// with `renewal`. Returns when renewals went out, and the longest that
+    /// the delayed leave event went without being restarted.
+    fn with_a_newcomer_each_second(renewal: &Result<Response, ErrorKind>) -> (Vec<u64>, u64) {
+        let mut upkeep = Upkeep::sticky(
+            Config::default(),
+            "@alice:example.com",
+            "DEVICE",
+            "member",
+            Slot::room_call(),
+            Vec::new(),
+        );
+        let (mut renewals, mut restarted_at, mut longest) = (Vec::new(), 0, 0);
+        for now_ms in (0..30_000).step_by(100) {
+            if now_ms % 1_000 == 500 {
+                upkeep.renew_early();
+            }
+            while let Poll::Request(request) = upkeep.poll(now_ms) {
+                let outcome = match request {
+                    Request::ScheduleDelayedLeave { .. } => scheduled("d1"),
+                    Request::UpdateDelayedLeave { .. } => {
+                        longest = longest.max(now_ms - restarted_at);
+                        restarted_at = now_ms;
+                        DONE
+                    }
+                    Request::SendMembership { .. } if upkeep.held.is_none() => DONE,
+                    Request::SendMembership { .. } => {
+                        renewals.push(now_ms);
+                        renewal.clone()
+                    }
+                };
+                upkeep.handle(now_ms, outcome);
+            }
+        }
+        (renewals, longest)
+    }
+
+    #[test]
+    fn early_renewals_go_out_once_in_a_while_however_often_they_are_asked_for() {
+        let (renewals, longest) = with_a_newcomer_each_second(&DONE);
+        // The first at once.
+        assert_eq!(renewals, [500, 5_500, 10_500, 15_500, 20_500, 25_500]);
+        assert!(longest < Config::default().delayed_leave_ms);
+    }
+
+    #[test]
+    fn a_refused_renewal_does_not_keep_the_delayed_leave_from_being_restarted() {
+        let refused = Err(ErrorKind::RateLimited {
+            retry_after_ms: Some(10_000),
+        });
+        let (renewals, longest) = with_a_newcomer_each_second(&refused);
+        // As patient as the homeserver asks.
+        assert_eq!(renewals, [500, 10_500, 20_500]);
+        assert!(longest < Config::default().delayed_leave_ms, "{longest}");
+    }
+
+    #[test]
+    fn a_wait_beyond_all_time_does_no_harm() {
+        let refused = || {
+            Err(ErrorKind::RateLimited {
+                retry_after_ms: Some(u64::MAX),
+            })
+        };
+        let (renewals, longest) = with_a_newcomer_each_second(&refused());
+        assert_eq!(renewals, [500]);
+        assert!(longest < Config::default().delayed_leave_ms);
+        let mut upkeep = joined();
+        let restart = update("d1", DelayedEventAction::Restart, Some(2_000));
+        assert_eq!(upkeep.poll(5_010), restart);
+        upkeep.handle(5_020, refused());
+        assert_eq!(upkeep.poll(5_020), Poll::Wait(Some(u64::MAX)));
     }
 
     #[test]
