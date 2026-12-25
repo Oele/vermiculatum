@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::reqwest::{self, Method, StatusCode};
 use matrix_sdk::ruma::api::client::state::send_state_event;
@@ -324,7 +325,7 @@ impl SdkClient {
     pub(crate) async fn well_known_of(&self, server: &str) -> Result<Value, Error> {
         let url = format!("https://{server}/.well-known/matrix/client");
         let request = self.client.http_client().raw().get(url);
-        answer(request.send().await?).await
+        answer_of_stranger(request.send().await?).await
     }
 
     /// Gets into an SFU through the standalone token service of a
@@ -351,7 +352,7 @@ impl SdkClient {
             .post(url)
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&body)?);
-        let answer = answer(request.send().await?).await?;
+        let answer = answer_of_stranger(request.send().await?).await?;
         match (answer["url"].as_str(), answer["jwt"].as_str()) {
             (Some(url), Some(jwt)) => Ok((url.to_owned(), jwt.to_owned())),
             _ => Err(Error::Refused {
@@ -814,14 +815,42 @@ fn delay_id(response: &Value) -> Result<String, Error> {
     }
 }
 
-/// Reads the answer to a request: its JSON, or how it was refused.
+/// Reads the answer of our own homeserver to a request: its JSON, or how it
+/// was refused.
 async fn answer(response: reqwest::Response) -> Result<Value, Error> {
+    read_answer(response, usize::MAX).await
+}
+
+/// The most that a server which is not our own homeserver may answer: far
+/// more than a well-known or a token takes.
+const MAX_ANSWER_OF_STRANGER: usize = 256 * 1024;
+
+/// The same for a server that a member of the call picked, which may be out
+/// to fill our memory. What counts is the size unpacked.
+async fn answer_of_stranger(response: reqwest::Response) -> Result<Value, Error> {
+    read_answer(response, MAX_ANSWER_OF_STRANGER).await
+}
+
+async fn read_answer(response: reqwest::Response, limit: usize) -> Result<Value, Error> {
     let status = response.status();
     let retry_after_s = response
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
-    let body = response.bytes().await?;
+    let mut body = Vec::new();
+    let mut chunks = std::pin::pin!(response.bytes_stream());
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit - body.len() {
+            return Err(Error::Refused {
+                status,
+                errcode: String::new(),
+                message: format!("the answer is longer than {limit} bytes"),
+                retry_after_ms: None,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
     if status.is_success() {
         return Ok(serde_json::from_slice(&body)?);
     }
@@ -831,7 +860,7 @@ async fn answer(response: reqwest::Response) -> Result<Value, Error> {
         errcode: body["errcode"].as_str().unwrap_or_default().to_owned(),
         message: body["error"].as_str().unwrap_or_default().to_owned(),
         retry_after_ms: retry_after_s
-            .map(|seconds| seconds * 1000)
+            .map(|seconds| seconds.saturating_mul(1000))
             .or_else(|| body["retry_after_ms"].as_u64()),
     })
 }
@@ -966,6 +995,43 @@ mod tests {
         );
         assert_eq!(kind(502, ""), ErrorKind::Transient);
         assert_eq!(kind(403, "M_FORBIDDEN"), ErrorKind::Permanent);
+    }
+
+    /// What we make of this answer from a server that is not our homeserver.
+    async fn read_of_stranger(response: wiremock::ResponseTemplate) -> Result<Value, Error> {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let client = Client::new(server.uri().parse().unwrap()).await.unwrap();
+        let request = client.http_client().raw().get(server.uri());
+        answer_of_stranger(request.send().await.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_a_stranger_is_read_up_to_a_size() {
+        let of_size = |size: usize| {
+            let body = format!("\"{}\"", "a".repeat(size - 2));
+            wiremock::ResponseTemplate::new(200).set_body_string(body)
+        };
+        let fits = read_of_stranger(of_size(MAX_ANSWER_OF_STRANGER)).await;
+        assert!(fits.unwrap().is_string());
+        let error = read_of_stranger(of_size(MAX_ANSWER_OF_STRANGER + 1)).await;
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::Permanent);
+    }
+
+    #[tokio::test]
+    async fn a_wait_beyond_all_time_is_read_as_one() {
+        let response = wiremock::ResponseTemplate::new(429)
+            .insert_header("retry-after", u64::MAX.to_string())
+            .set_body_json(json!({}));
+        assert_eq!(
+            read_of_stranger(response).await.unwrap_err().kind(),
+            ErrorKind::RateLimited {
+                retry_after_ms: Some(u64::MAX)
+            }
+        );
     }
 
     #[test]
