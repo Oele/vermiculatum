@@ -8,6 +8,7 @@
 //! its clock.
 
 mod client;
+mod in_room;
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::ready;
@@ -22,11 +23,11 @@ use matrix_sdk::deserialized_responses::{
 use matrix_sdk::event_handler::{EventHandlerDropGuard, HandlerKind, RawEvent, SyncEvent};
 use matrix_sdk::executor::{AbortOnDrop, JoinHandle, JoinHandleExt, spawn};
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
-use matrix_sdk::ruma::events::room::member::{MembershipState, SyncRoomMemberEvent};
+use matrix_sdk::ruma::events::room::member::SyncRoomMemberEvent;
 use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
 use matrix_sdk::ruma::events::{False, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, UserId};
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId};
 use matrix_sdk_base::crypto::store::types::RoomKeyInfo;
 use matrix_sdk_base::sticky::StickyEventsUpdate;
 use serde::Deserialize;
@@ -44,6 +45,8 @@ pub use vermiculatum::sticky::EventType as StickyEventType;
 
 pub use client::{Error, SdkClient};
 pub use matrix_sdk_base::crypto::CollectStrategy;
+
+use in_room::InRoom;
 
 /// The clock and timer of the platform matrix-rust-sdk runs on.
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,7 +83,7 @@ pub struct Call {
     events: Events,
     task: JoinHandle<Result<(), CallError>>,
     _handlers: Vec<EventHandlerDropGuard>,
-    _sticky_task: AbortOnDrop<()>,
+    _background: AbortOnDrop<()>,
 }
 
 impl Call {
@@ -108,6 +111,10 @@ impl Call {
     ///
     /// Members of one homeserver are usually on the same SFU, which takes
     /// one connection for all of them: compare the URLs.
+    ///
+    /// If our homeserver has no tokens for that SFU, this shows our OpenID
+    /// token to the token service that the homeserver of the member vouches
+    /// for: see [`livekit::may_show_openid_token`].
     pub async fn sfu_of(&self, member: &Member) -> Result<Option<SfuAccess>, Error> {
         match member.transport() {
             Some(transport) => self.access(transport, &member.user_id).await,
@@ -572,14 +579,16 @@ async fn decrypt(room: &Room, unread: Unread, now_ms: u64) -> Read {
 struct StickyFeed {
     room: Room,
     handle: Handle,
+    in_room: Arc<InRoom>,
     unread: Arc<Mutex<HashMap<String, Unread>>>,
 }
 
 impl StickyFeed {
-    fn new(room: &Room, handle: &Handle) -> Self {
+    fn new(room: &Room, handle: &Handle, in_room: &Arc<InRoom>) -> Self {
         Self {
             room: room.clone(),
             handle: handle.clone(),
+            in_room: in_room.clone(),
             unread: Arc::default(),
         }
     }
@@ -593,18 +602,20 @@ impl StickyFeed {
         let now_ms = SdkRuntime.now_ms();
         let mut readable = Vec::new();
         let mut sessions = BTreeSet::new();
+        let mut senders = BTreeSet::new();
         for event in events {
             match Read::from_homeserver(event, now_ms) {
                 Read::Event(event) => readable.push(event),
-                // Those of users who left do not count, read or not.
-                Read::Encrypted(unread) if !has_left(&self.room, &unread.about.sender).await => {
+                Read::Encrypted(unread) => {
                     sessions.insert(unread.session_id.clone());
+                    senders.insert(unread.about.sender.clone());
                     self.unread().insert(unread.about.event_id.clone(), unread);
                 }
-                Read::Encrypted(_) | Read::Neither => {}
+                Read::Neither => {}
             }
         }
         if !sessions.is_empty() {
+            self.in_room.introduce(senders).await;
             self.tell_unread();
         }
         self.feed(readable).await;
@@ -654,7 +665,14 @@ impl StickyFeed {
     /// has leaving.
     async fn feed(&self, events: Vec<SyncStickyEvent>) {
         let ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
-        feed_sticky(&self.room, &self.handle, events).await;
+        let now_ms = SdkRuntime.now_ms();
+        let sticky = events.into_iter().filter_map(|e| e.into_sticky(now_ms));
+        let sticky: Vec<StickyEvent> = sticky.collect();
+        if !sticky.is_empty() {
+            let senders = sticky.iter().map(|event| event.sender.clone());
+            self.in_room.introduce(senders.collect::<Vec<_>>()).await;
+            self.handle.sticky_events(sticky);
+        }
         let read = {
             let mut unread = self.unread();
             ids.iter().filter(|id| unread.remove(*id).is_some()).count()
@@ -739,30 +757,20 @@ fn from_sdk(events: &[matrix_sdk_base::sticky::StickyEvent]) -> Vec<SyncStickyEv
     events.iter().filter_map(read).collect()
 }
 
-/// Whether a user is known not to be in a room anymore. Not knowing a
-/// member is no sign of anything: the client may just not have loaded it.
-async fn has_left(room: &Room, user_id: &str) -> bool {
-    match <&UserId>::try_from(user_id) {
-        Ok(user_id) => matches!(
-            room.get_member_no_sync(user_id).await,
-            Ok(Some(member)) if *member.membership() != MembershipState::Join
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Hands a call the sticky membership events among `events` that count.
-async fn feed_sticky(room: &Room, handle: &Handle, events: Vec<SyncStickyEvent>) {
-    let now_ms = SdkRuntime.now_ms();
-    let mut counting = Vec::new();
-    for event in events.into_iter().filter_map(|e| e.into_sticky(now_ms)) {
-        if !has_left(room, &event.sender).await {
-            counting.push(event);
-        }
-    }
-    if !counting.is_empty() {
-        handle.sticky_events(counting);
-    }
+/// The event that a redaction takes away in this room. Where the redaction
+/// names it goes by the version of the room, and only there has a homeserver
+/// checked that its sender may take that event away.
+fn redacted_by(room: &Room, event: &SyncRoomRedactionEvent) -> Option<OwnedEventId> {
+    let SyncRoomRedactionEvent::Original(event) = event else {
+        return None;
+    };
+    let rules = room.clone_info().room_version_rules_or_default();
+    let redacts = if rules.redaction.content_field_redacts {
+        &event.content.redacts
+    } else {
+        &event.redacts
+    };
+    redacts.clone()
 }
 
 /// A key message as sync delivers it.
@@ -865,6 +873,11 @@ pub struct Trust {
 ///
 /// The client has to be syncing for the call to see who else is there and
 /// to receive their keys. Without a `config`, [`default_config`] is used.
+///
+/// Only users who are in the room count as members of the call. With
+/// [`Config::keys`] that takes the member list of the room. If the client
+/// does not have it, joining waits for it for up to ten seconds, and whoever
+/// the client does not know to be in the room follows once it is there.
 pub async fn join(room: &Room, slot: Slot, config: Option<Config>) -> Result<Call, Error> {
     Box::pin(join_with(room, slot, config, Trust::default())).await
 }
@@ -888,6 +901,7 @@ pub async fn join_with(
         config.transports = sdk_client.rtc_transports().await?;
     }
     let transports = config.transports.clone();
+    let hands_out_keys = config.keys.is_some();
     let wire_slot = config.wire_slot(&slot);
     let owned_state_keys = room
         .version()
@@ -903,8 +917,8 @@ pub async fn join_with(
 
     // The handlers go in first, so that nothing falls between what the
     // store has now and what sync brings next.
-    let members = Arc::new(Mutex::new(HashMap::new()));
-    let sticky = StickyFeed::new(room, &handle);
+    let in_room = Arc::new(InRoom::new(room, &handle, hands_out_keys));
+    let sticky = StickyFeed::new(room, &handle, &in_room);
     let sdk_sticky = room.sticky_events().subscribe();
     let keys = client.encryption().room_keys_received_stream().await;
     let slots = Arc::new(SlotWatch {
@@ -913,27 +927,35 @@ pub async fn join_with(
         keys: slot_state_keys(&slot, &wire_slot),
         refresh_lock: tokio::sync::Mutex::new(()),
     });
-    let handlers = watch(room, &slots, &members, &handle, &sticky, trust.accept_from);
-    let sticky_task = spawn(sticky.clone().follow(sdk_sticky, keys)).abort_on_drop();
+    let handlers = watch(room, &slots, &in_room, &handle, &sticky, trust.accept_from);
+    let gaps = room.subscribe_to_updates();
+    let background = spawn({
+        let (sticky, in_room) = (sticky.clone(), in_room.clone());
+        async move {
+            let sticky = sticky.follow(sdk_sticky, keys);
+            future::join3(sticky, in_room.keep_list(), in_room.watch_gaps(gaps)).await;
+        }
+    })
+    .abort_on_drop();
     slots.refresh().await?;
     // The sticky events that matrix-rust-sdk has of the room, which it
     // does with sliding sync, and those from before what sync shows of the
     // room. A homeserver without them has none to give.
-    sticky
-        .feed(from_sdk(&room.sticky_events().unexpired()))
-        .await;
-    match sdk_client.sticky_events(room.room_id().as_str()).await {
-        Ok(events) => {
-            debug!(count = events.len(), "sticky events from before our sync");
-            sticky.take(events).await;
+    let earlier = async {
+        sticky
+            .feed(from_sdk(&room.sticky_events().unexpired()))
+            .await;
+        match sdk_client.sticky_events(room.room_id().as_str()).await {
+            Ok(events) => {
+                debug!(count = events.len(), "sticky events from before our sync");
+                sticky.take(events).await;
+            }
+            Err(error) => debug!(%error, "could not ask for the sticky events of the room"),
         }
-        Err(error) => debug!(%error, "could not ask for the sticky events of the room"),
-    }
-    for (state_key, event) in member_state(room).await? {
-        // What sync brought in the meantime is newer.
-        lock(&members).entry(state_key).or_insert(event);
-    }
-    feed(room, &members, &handle).await;
+    };
+    future::join(in_room.wait_for_list(), earlier).await;
+    in_room.earlier_state(member_state(room).await?);
+    in_room.tell().await;
 
     Ok(Call {
         client: sdk_client,
@@ -945,7 +967,7 @@ pub async fn join_with(
         events,
         task: spawn(call),
         _handlers: handlers,
-        _sticky_task: sticky_task,
+        _background: background,
     })
 }
 
@@ -954,28 +976,26 @@ pub async fn join_with(
 fn watch(
     room: &Room,
     slots: &Arc<SlotWatch>,
-    members: &Arc<MemberState>,
+    in_room: &Arc<InRoom>,
     handle: &Handle,
     sticky: &StickyFeed,
     accept_from: KeyTrust,
 ) -> Vec<EventHandlerDropGuard> {
     let client = room.client();
-    // The membership events of the room by state key, kept up by sync.
     let member_handler = client.add_room_event_handler(room.room_id(), {
-        let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
+        let in_room = in_room.clone();
         move |event: SyncMemberEvent| {
             let (state_key, event) = event.into_parts();
-            lock(&members).insert(state_key, event);
-            let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
-            async move { feed(&room, &members, &handle).await }
+            let in_room = in_room.clone();
+            async move { in_room.state_event(state_key, event).await }
         }
     });
     // Who is in the room decides whose membership of the call counts.
     let room_member_handler = client.add_room_event_handler(room.room_id(), {
-        let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
+        let in_room = in_room.clone();
         move |_: SyncRoomMemberEvent| {
-            let (room, members, handle) = (room.clone(), members.clone(), handle.clone());
-            async move { feed(&room, &members, &handle).await }
+            let in_room = in_room.clone();
+            async move { in_room.tell().await }
         }
     });
     let key_handler = client.add_event_handler({
@@ -1020,12 +1040,10 @@ fn watch(
         }
     });
     let redaction_handler = client.add_room_event_handler(room.room_id(), {
-        let handle = handle.clone();
+        let (room, handle) = (room.clone(), handle.clone());
         move |event: SyncRoomRedactionEvent| {
-            if let SyncRoomRedactionEvent::Original(event) = &event
-                && let Some(redacts) = event.redacts.as_ref().or(event.content.redacts.as_ref())
-            {
-                handle.redacted(redacts.as_str());
+            if let Some(redacted) = redacted_by(&room, &event) {
+                handle.redacted(redacted.as_str());
             }
             async {}
         }
@@ -1054,24 +1072,8 @@ fn watch(
     .into()
 }
 
-type MemberState = Mutex<HashMap<String, MemberEvent>>;
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().expect("no panic while this is held")
-}
-
-/// Tells a call the membership events of the room, without those of users
-/// who are known not to be in the room anymore: a kick or a leave does not
-/// take the call membership along.
-async fn feed(room: &Room, members: &MemberState, handle: &Handle) {
-    let events: Vec<_> = lock(members).values().cloned().collect();
-    let mut counting = Vec::new();
-    for event in events {
-        if !has_left(room, &event.sender).await {
-            counting.push(event);
-        }
-    }
-    handle.room_state(counting);
 }
 
 /// The call membership events in the state of a room, as the client has them

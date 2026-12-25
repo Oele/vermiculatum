@@ -7,6 +7,7 @@
 //! room, and take from its [`Events`] what the application and its media
 //! layer need to know.
 
+use std::collections::BTreeSet;
 use std::future::{Future, pending};
 use std::pin::pin;
 
@@ -123,6 +124,7 @@ enum Input {
     RoomState(Vec<MemberEvent>),
     Sticky(Vec<StickyEvent>),
     Unreadable(Vec<Unreadable>),
+    NotInRoom(BTreeSet<String>),
     Redacted(String),
     Slot(Option<Value>),
     KeyMessage {
@@ -153,7 +155,8 @@ impl Handle {
 
     /// Tells the call what membership events ([`room_state::EVENT_TYPE`])
     /// are in the state of the room. Call this at the start and whenever one
-    /// of them changes, with all of them.
+    /// of them changes, with all of them. Those of users who are not in the
+    /// room do not count: see [`Self::not_in_room`].
     pub fn room_state(&self, events: Vec<MemberEvent>) {
         self.send(Input::RoomState(events));
     }
@@ -162,8 +165,8 @@ impl Handle {
     /// [`sticky::STABLE_EVENT_TYPE`]) of the room as they come in, from the
     /// timeline or from the sticky section of a sync, decrypted if they
     /// were encrypted. Once is enough for each, more does no harm, and the
-    /// order does not matter. Leave out those of users who are not in the
-    /// room.
+    /// order does not matter. Those of users who are not in the room do not
+    /// count: see [`Self::not_in_room`].
     pub fn sticky_events(&self, events: Vec<StickyEvent>) {
         self.send(Input::Sticky(events));
     }
@@ -171,14 +174,28 @@ impl Handle {
     /// Tells the call which sticky events of the room it cannot read (yet),
     /// all of them each time: those that came encrypted with a key that the
     /// device does not have. Call this whenever that changes, and hand an
-    /// event to [`Self::sticky_events`] once it can be read. Leave out
-    /// those of users who are not in the room.
+    /// event to [`Self::sticky_events`] once it can be read. Those of users
+    /// who are not in the room do not count: see [`Self::not_in_room`].
     ///
     /// Before telling the room that it started the call, a call waits a
     /// while ([`UNREADABLE_WAIT_MS`]) for these to be read, since any of
     /// them may be someone already in it.
     pub fn unreadable_sticky_events(&self, events: Vec<Unreadable>) {
         self.send(Input::Unreadable(events));
+    }
+
+    /// Tells the call which of the users it gets events of are not in the
+    /// room, all of them each time. Nothing of theirs counts for as long as
+    /// they are not: they are not in the call, and get no key of ours.
+    ///
+    /// A membership of the call outlives that of the room: someone who is
+    /// kicked, is banned or leaves does not take it along. So call this
+    /// whenever someone's membership of the room changes, and before handing
+    /// over the first event of a user who is not in it. A user who may have
+    /// gone without the client having heard is best counted as gone where
+    /// media keys are handed out.
+    pub fn not_in_room(&self, users: impl IntoIterator<Item = String>) {
+        self.send(Input::NotInRoom(users.into_iter().collect()));
     }
 
     /// Tells the call the content of the slot event of its slot: the state
@@ -194,6 +211,9 @@ impl Handle {
 
     /// Tells the call that an event of the room was redacted, which ends a
     /// sticky membership it carried. Events of other kinds are ignored.
+    ///
+    /// Go by the field that the version of the room has for it, as that is
+    /// the one that the homeserver checked.
     pub fn redacted(&self, event_id: &str) {
         self.send(Input::Redacted(event_id.to_owned()));
     }
@@ -296,16 +316,20 @@ struct Seen {
     slot_state: SlotState,
     room_state: Vec<MemberEvent>,
     unreadable: Vec<Unreadable>,
+    /// The users who are not in the room.
+    absent: BTreeSet<String>,
 }
 
 impl Seen {
     /// Whether some sticky event that cannot be read may be a member: one
-    /// that is sticky still, and that no later event of its sender took
-    /// the place of.
+    /// that is sticky still, that no later event of its sender took the
+    /// place of, and whose sender is in the room.
     fn has_unreadable(&self, now_ms: u64) -> bool {
-        self.unreadable
-            .iter()
-            .any(|event| event.sticky_until > now_ms && !self.roster.overtakes(event, now_ms))
+        self.unreadable.iter().any(|event| {
+            event.sticky_until > now_ms
+                && !self.absent.contains(&event.sender)
+                && !self.roster.overtakes(event, now_ms)
+        })
     }
 
     /// Whether a later event of the sender of some sticky event that cannot
@@ -725,6 +749,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             Some(Input::RoomState(events)) => seen.room_state = events,
             Some(Input::Sticky(events)) => seen.roster.extend(events),
             Some(Input::Unreadable(events)) => seen.unreadable = events,
+            Some(Input::NotInRoom(users)) => seen.absent = users,
             Some(Input::Redacted(event_id)) => seen.roster.redact(&event_id),
             Some(Input::Slot(content)) => {
                 let slot_state = self.slot.state(content.as_ref());
@@ -764,6 +789,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             roster,
             slot_state,
             room_state,
+            absent,
             ..
         } = seen;
         let mut members = roster.members(&self.slot, now_ms);
@@ -778,6 +804,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 members.push(member);
             }
         }
+        members.retain(|member| !absent.contains(&member.user_id));
         members.sort_by(|a, b| (a.created_ts, &a.event_id).cmp(&(b.created_ts, &b.event_id)));
         members
     }

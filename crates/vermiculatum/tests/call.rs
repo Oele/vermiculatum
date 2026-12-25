@@ -1790,3 +1790,77 @@ fn leaves_a_slot_that_is_closed_when_its_membership_is_sticky() {
     assert!(events.contains(&Event::SlotClosed));
     assert_eq!(statuses(&events), [Status::Leaving, Status::Left]);
 }
+
+/// Runs a call with media keys and two others in it, one per format, of
+/// whom `gone` turns out not to be in the room. Returns the devices in the
+/// call before that and after, those that got the key we use after, and the
+/// devices in the call once they are back in the room.
+fn with_someone_not_in_the_room(gone: &str) -> [Vec<String>; 4] {
+    let world = World::new();
+    let (handle, mut events, call) = start_sticky(&world, Some(keys::Config::default()));
+    let mut call = pin!(call);
+    let now = world.now.get();
+    let slot = Slot::room_call();
+    let join = sticky::join_content("@a:example.com", "A", "ida", &slot, &[], None);
+    handle.sticky_events(vec![sticky_event("$a", "@a:example.com", now, join)]);
+    handle.room_state(vec![other("@b:example.com", "B", now)]);
+    let members = |events: &mut Events| -> Vec<String> {
+        let drained = drain(events);
+        let last = member_lists(&drained).last().copied().unwrap();
+        let mut devices: Vec<_> = last.iter().map(|m| m.device_id.clone()).collect();
+        devices.sort();
+        devices
+    };
+    // Well past the time in which a new key is not replaced.
+    assert!(pass(&world, &mut call, 30_000).is_none());
+    let before = members(&mut events);
+
+    world.key_messages.borrow_mut().clear();
+    handle.not_in_room([gone.to_owned()]);
+    assert!(pass(&world, &mut call, 5_000).is_none());
+    let after = members(&mut events);
+    let sent = world.key_messages.borrow();
+    let recipients = sent.iter().flat_map(|(recipients, _)| recipients);
+    let got_key = recipients.map(|d| d.device_id.clone()).collect();
+    drop(sent);
+
+    handle.not_in_room([]);
+    assert!(pass(&world, &mut call, 5_000).is_none());
+    [before, after, got_key, members(&mut events)]
+}
+
+#[test]
+fn someone_who_is_not_in_the_room_is_not_in_the_call_and_gets_no_key() {
+    let devices = |of: &[&str]| of.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let all = devices(&["A", "B", "MYDEVICE"]);
+    assert_eq!(
+        with_someone_not_in_the_room("@a:example.com"),
+        [
+            all.clone(),
+            devices(&["B", "MYDEVICE"]),
+            devices(&["B"]),
+            all.clone()
+        ]
+    );
+    assert_eq!(
+        with_someone_not_in_the_room("@b:example.com"),
+        [
+            all.clone(),
+            devices(&["A", "MYDEVICE"]),
+            devices(&["A"]),
+            all
+        ]
+    );
+}
+
+#[test]
+fn does_not_wait_with_ringing_for_someone_who_is_not_in_the_room() {
+    let world = World::new();
+    let (handle, call) = start_ringing_beside_unreadable(&world);
+    let mut call = pin!(call);
+    handle.not_in_room(["@them:example.com".to_owned()]);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    handle.room_state(world.room_state(&[]));
+    assert!(pass(&world, &mut call, 1).is_none());
+    assert_eq!(world.room_events.borrow().len(), 1);
+}
