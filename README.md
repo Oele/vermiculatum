@@ -60,8 +60,17 @@ What is there:
   or from the standalone token service that came before. Such a service
   sees our OpenID token, which proves who we are to whoever holds it, so it
   gets it only when it is one of our own homeserver's, or one the
-  homeserver of the member vouches for in its well-known, over HTTPS: a
-  member cannot name a service of its own to collect it.
+  homeserver of the member vouches for in its well-known, over HTTPS. That
+  keeps out a service that only the member vouches for, but not one of a
+  member who runs a homeserver of its own. An application that wants to
+  show the token to no server but its own can leave out `Call::sfu_of` for
+  members whose homeserver it does not trust, and goes without their media
+  where our homeserver has no tokens for their SFU.
+
+Only memberships of users who are in the room count. With media keys that
+takes the member list of the room, which joining a call asks for if the
+client does not have it: someone the client does not know to be in the room
+is not in the call and gets no key until the list is there.
 
 In an encrypted room a sticky membership is sent encrypted, as the reference
 client sends its own (with matrix-rust-sdk 0.20's sticky sending). Only the

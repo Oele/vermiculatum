@@ -146,7 +146,9 @@ pub fn vouched_service_urls(well_known: &Value) -> Vec<&str> {
 /// in the room; so it gets the token only if it is one of `own`, the
 /// transports of our own homeserver, or, over HTTPS, one that the
 /// homeserver of that member vouches for (`vouched`, see
-/// [`vouched_service_urls`]).
+/// [`vouched_service_urls`]). A member who runs that homeserver can have it
+/// vouch for anything: to show the token to nobody like that, pass nothing
+/// for `vouched`.
 pub fn may_show_openid_token(service_url: &str, own: &[Transport], vouched: &[&str]) -> bool {
     let same = |other: &str| other.trim_end_matches('/') == service_url.trim_end_matches('/');
     let ours = own.iter().any(|transport| {
