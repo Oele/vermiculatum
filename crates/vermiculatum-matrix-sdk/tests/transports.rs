@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use vermiculatum::MatrixClient;
 use vermiculatum_matrix_sdk::SdkClient;
@@ -48,7 +50,7 @@ async fn well_known(server: &MockServer) {
 }
 
 async fn transports(server: &MockServer) -> Vec<Value> {
-    let client = SdkClient::new(common::client(server).await).unwrap();
+    let client = SdkClient::new(common::client(server, Arc::default()).await).unwrap();
     let found = client.rtc_transports().await.unwrap();
     found
         .iter()

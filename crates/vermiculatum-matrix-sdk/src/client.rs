@@ -1043,7 +1043,7 @@ mod tests {
     #[tokio::test]
     async fn an_openid_token_is_asked_for_by_the_service_it_is_for() {
         let server = wiremock::MockServer::start().await;
-        let client = SdkClient::new(common::client(&server).await).unwrap();
+        let client = SdkClient::new(common::client(&server, Arc::default()).await).unwrap();
         let service = format!("{}/tokens", server.uri());
         let token = json!({ "access_token": "for-the-service" });
         let access = json!({ "url": "wss://sfu.example.org", "jwt": "room-token" });

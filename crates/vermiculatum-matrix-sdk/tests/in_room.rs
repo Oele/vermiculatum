@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -10,6 +12,15 @@ use futures_util::StreamExt;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, room_id};
 use matrix_sdk::{Client, Room};
+use matrix_sdk_base::crypto::encrypt_room_key_export;
+use matrix_sdk_base::crypto::olm::ExportedRoomKey;
+use matrix_sdk_base::crypto::store::MemoryStore;
+use matrix_sdk_base::crypto::vodozemac::megolm::{
+    GroupSession, InboundGroupSession, SessionConfig,
+};
+use matrix_sdk_base::crypto::vodozemac::{
+    Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+};
 use serde_json::{Value, json};
 use vermiculatum::call::{Config, Event};
 use vermiculatum::{Slot, keys, room_state};
@@ -73,6 +84,8 @@ fn sticky(user: &str) -> Value {
 struct World {
     server: MockServer,
     client: Client,
+    /// Where the client has its keys.
+    crypto_store: Arc<MemoryStore>,
     syncs: AtomicUsize,
 }
 
@@ -100,7 +113,8 @@ impl World {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$ours" })))
             .mount(&server)
             .await;
-        let client = common::client(&server).await;
+        let crypto_store = Arc::new(MemoryStore::new());
+        let client = common::client(&server, crypto_store.clone()).await;
         let us = client.user_id().unwrap().to_string();
         let create = json!({ "creator": BOB, "room_version": room_version });
         let mut all = vec![
@@ -111,6 +125,7 @@ impl World {
         let world = Self {
             server,
             client,
+            crypto_store,
             syncs: AtomicUsize::new(0),
         };
         world.sync(all, vec![], false).await;
@@ -179,14 +194,14 @@ fn members<const N: usize>(mut list: [Value; N]) -> ResponseTemplate {
 /// see that it stays so.
 async fn settles_on(call: &mut Call, users: &[&str]) {
     let mut now: Vec<String> = Vec::new();
-    let mut wait = Duration::from_secs(10);
+    let mut wait = Duration::from_secs(20);
     loop {
         match tokio::time::timeout(wait, call.events().next()).await {
             Ok(Some(Event::Members(members))) => {
                 now = members.into_iter().map(|member| member.user_id).collect();
                 now.sort();
                 let there = now == users;
-                wait = Duration::from_millis(if there { 300 } else { 10_000 });
+                wait = Duration::from_millis(if there { 300 } else { 20_000 });
             }
             Ok(Some(_)) => {}
             Ok(None) => panic!("the call ended"),
@@ -309,4 +324,110 @@ async fn a_redaction_counts_only_where_the_room_version_has_it() {
     assert!(bob_stays("10", Some("$other"), bob).await);
     assert!(!bob_stays("11", None, bob).await);
     assert!(bob_stays("11", bob, Some("$other")).await);
+}
+
+/// Encrypts events as a member of the room does, for our client to decrypt.
+struct Sender {
+    session: GroupSession,
+    identity_key: String,
+    /// What decrypts all that this encrypts.
+    room_key: ExportedRoomKey,
+}
+
+impl Sender {
+    fn new() -> Self {
+        let session = GroupSession::new(SessionConfig::version_1());
+        let inbound = InboundGroupSession::new(&session.session_key(), SessionConfig::version_1());
+        let identity = Curve25519SecretKey::new();
+        let identity_key = Curve25519PublicKey::from(&identity).to_base64();
+        let ed25519 = Ed25519SecretKey::new().public_key().to_base64();
+        let room_key = serde_json::from_value(json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "room_id": ROOM,
+            "sender_key": identity_key, "session_id": session.session_id(),
+            "session_key": inbound.export_at_first_known_index().to_base64(),
+            "sender_claimed_keys": { "ed25519": ed25519 },
+            "forwarding_curve25519_key_chain": [],
+        }));
+        Self {
+            session,
+            identity_key,
+            room_key: room_key.unwrap(),
+        }
+    }
+
+    async fn give_key_to(&self, client: &Client) {
+        let export =
+            encrypt_room_key_export(std::slice::from_ref(&self.room_key), "passphrase", 1).unwrap();
+        let name = client.user_id().unwrap().as_str().replace(':', "-");
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::write(&path, export).unwrap();
+        let encryption = client.encryption();
+        let import = encryption.import_room_keys(path.clone(), "passphrase");
+        assert_eq!(import.await.unwrap().imported_count, 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The event that `payload` is in, from Carol.
+    fn encrypt(&mut self, id: &str, mut payload: Value) -> Value {
+        payload["room_id"] = ROOM.into();
+        let ciphertext = self.session.encrypt(payload.to_string()).to_base64();
+        let content = json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": ciphertext,
+            "sender_key": self.identity_key, "device_id": "PHONE",
+            "session_id": self.session.session_id(),
+        });
+        event(id, "m.room.encrypted", CAROL, &content)
+    }
+}
+
+/// Whether a key is found that comes after another process has used the keys
+/// of the client, as the one that shows notifications on iOS does. The
+/// client starts over with them then. With `held` something in the app
+/// still has what it had before.
+async fn finds_a_late_key(held: bool) {
+    let there = [BOB, CAROL].map(|user| room_member(user, "join"));
+    let world = World::new("11", there.to_vec()).await;
+    let app = world.client.encryption();
+    app.enable_cross_process_store_lock("app".to_owned())
+        .await
+        .unwrap();
+    let mut call = world.join(false).await;
+
+    let mut sender = Sender::new();
+    let mut membership = sticky(CAROL);
+    let sticky_part = membership["sticky"].take();
+    let mut carol = sender.encrypt("$carol", membership);
+    carol["sticky"] = sticky_part;
+    world.sync(vec![], vec![sticky(BOB), carol], false).await;
+    settles_on(&mut call, &[BOB]).await;
+
+    let mut before = std::pin::pin!(app.room_keys_received_stream().await.unwrap());
+    let device = app.get_own_device().await.unwrap().unwrap();
+    let device = held.then_some(device);
+    let notifications = common::client(&world.server, world.crypto_store.clone()).await;
+    let theirs = notifications.encryption();
+    theirs
+        .enable_cross_process_store_lock("notifications".to_owned())
+        .await
+        .unwrap();
+    drop(theirs.spin_lock_store(None).await.unwrap());
+    drop(app.spin_lock_store(None).await.unwrap());
+
+    sender.give_key_to(&world.client).await;
+    settles_on(&mut call, &[BOB, CAROL]).await;
+    // What listened before was not told of the key.
+    let told = tokio::time::timeout(Duration::from_millis(100), before.next()).await;
+    assert_eq!(told.is_err(), held);
+    assert!(told.ok().flatten().is_none());
+    drop(device);
+}
+
+#[tokio::test]
+async fn a_late_key_is_found_after_the_client_started_over() {
+    finds_a_late_key(false).await;
+}
+
+#[tokio::test]
+async fn a_late_key_is_found_when_something_holds_on_to_what_was_before() {
+    finds_a_late_key(true).await;
 }

@@ -31,6 +31,8 @@ use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
 use matrix_sdk::ruma::events::{False, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId};
+use matrix_sdk::sleep::sleep;
+use matrix_sdk::timeout::timeout;
 use matrix_sdk_base::crypto::store::types::RoomKeyInfo;
 use matrix_sdk_base::sticky::StickyEventsUpdate;
 use serde::Deserialize;
@@ -61,7 +63,7 @@ impl Runtime for SdkRuntime {
     }
 
     async fn sleep(&self, duration_ms: u64) {
-        matrix_sdk::sleep::sleep(Duration::from_millis(duration_ms)).await;
+        sleep(Duration::from_millis(duration_ms)).await;
     }
 }
 
@@ -439,6 +441,11 @@ impl SyncEvent for Undecrypted {
 
 const ENCRYPTED: &str = "m.room.encrypted";
 
+/// How long to listen for room keys before listening anew, and how long to
+/// wait with that when listening came to an end by itself.
+const LISTEN_ANEW: Duration = Duration::from_secs(10);
+const LISTEN_PAUSE: Duration = Duration::from_millis(100);
+
 impl SyncStickyEvent {
     /// When the event stops being sticky by our clock, if it is sticky at
     /// all. What the homeserver says is left of it counts. Where it does
@@ -699,32 +706,48 @@ impl StickyFeed {
     /// Follows the sticky events that matrix-rust-sdk keeps of the room,
     /// which it does with sliding sync, and the room keys that come in, for
     /// as long as the call lasts.
-    async fn follow<K, E>(self, updates: broadcast::Receiver<StickyEventsUpdate>, keys: Option<K>)
-    where
-        K: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
-    {
-        let room_id = self.room.room_id().to_owned();
-        let keys = async {
-            let Some(keys) = keys else { return };
-            let mut keys = std::pin::pin!(keys);
-            while let Some(keys) = keys.next().await {
-                match keys {
-                    Ok(keys) => {
-                        let sessions: BTreeSet<String> = keys
-                            .into_iter()
-                            .filter(|key| key.room_id == room_id)
-                            .map(|key| key.session_id)
-                            .collect();
-                        if !sessions.is_empty() {
-                            self.retry(Some(&sessions)).await;
-                        }
-                    }
-                    // Some went by unseen.
-                    Err(_) => self.retry(None).await,
-                }
+    async fn follow(self, updates: broadcast::Receiver<StickyEventsUpdate>) {
+        future::join(self.follow_keys(), self.follow_sdk(updates)).await;
+    }
+
+    /// Tries again to read what waits for a room key as they come in.
+    ///
+    /// matrix-rust-sdk starts over with its keys when another process has
+    /// used them, as the one that shows notifications on iOS does. What
+    /// listened until then hears nothing more. It ends, but not as long as
+    /// anything holds on to what was there before, so this listens anew
+    /// every so often as well.
+    async fn follow_keys(&self) {
+        let encryption = self.room.client().encryption();
+        while let Some(keys) = encryption.room_keys_received_stream().await {
+            // Some may have come while nobody listened.
+            self.retry(None).await;
+            if timeout(self.hear_keys(keys), LISTEN_ANEW).await.is_ok() {
+                sleep(LISTEN_PAUSE).await;
             }
-        };
-        future::join(keys, self.follow_sdk(updates)).await;
+        }
+    }
+
+    /// Tries again to read what waits for one of `keys`, until those end.
+    async fn hear_keys<E>(&self, keys: impl Stream<Item = Result<Vec<RoomKeyInfo>, E>>) {
+        let room_id = self.room.room_id();
+        let mut keys = std::pin::pin!(keys);
+        while let Some(keys) = keys.next().await {
+            match keys {
+                Ok(keys) => {
+                    let sessions: BTreeSet<String> = keys
+                        .into_iter()
+                        .filter(|key| key.room_id == room_id)
+                        .map(|key| key.session_id)
+                        .collect();
+                    if !sessions.is_empty() {
+                        self.retry(Some(&sessions)).await;
+                    }
+                }
+                // Some went by unseen.
+                Err(_) => self.retry(None).await,
+            }
+        }
     }
 
     async fn follow_sdk(&self, mut updates: broadcast::Receiver<StickyEventsUpdate>) {
@@ -923,7 +946,6 @@ pub async fn join_with(
     let in_room = Arc::new(InRoom::new(room, &handle, hands_out_keys));
     let sticky = StickyFeed::new(room, &handle, &in_room);
     let sdk_sticky = room.sticky_events().subscribe();
-    let keys = client.encryption().room_keys_received_stream().await;
     let slots = Arc::new(SlotWatch {
         room: room.clone(),
         handle: handle.clone(),
@@ -935,7 +957,7 @@ pub async fn join_with(
     let background = spawn({
         let (sticky, in_room) = (sticky.clone(), in_room.clone());
         async move {
-            let sticky = sticky.follow(sdk_sticky, keys);
+            let sticky = Box::pin(sticky.follow(sdk_sticky));
             future::join3(sticky, in_room.keep_list(), in_room.watch_gaps(gaps)).await;
         }
     })

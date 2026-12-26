@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -100,7 +101,7 @@ async fn stable_call_uses_open_uppercase_slot_for_sync_and_its_sfu_token() {
         .mount(&server)
         .await;
 
-    let client = common::client(&server).await;
+    let client = common::client(&server, Arc::default()).await;
     let user = client.user_id().unwrap().as_str();
     let initial = vec![
         state_event(

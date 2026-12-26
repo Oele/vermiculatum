@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use matrix_sdk::ruma::room_id;
 use serde_json::{Value, json};
 use vermiculatum::{ClientError, ErrorKind, MatrixClient};
@@ -38,7 +40,7 @@ async fn joined_client_of(server: &MockServer, versions: Value, features: Value)
         .with_priority(10)
         .mount(server)
         .await;
-    let client = common::client(server).await;
+    let client = common::client(server, Arc::default()).await;
     client
         .join_room_by_id(room_id!("!room:example.org"))
         .await
