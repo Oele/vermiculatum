@@ -82,6 +82,11 @@ impl Config {
 /// sending its membership again for us, comes well within this.
 pub const UNREADABLE_WAIT_MS: u64 = 10_000;
 
+/// The longest a call sleeps before it looks again. How long a membership
+/// lasts is for its sender to say, and the timer of a browser goes off at
+/// once when it is set to more than 24 days.
+const MAX_SLEEP_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Something the application may want to know about the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -683,12 +688,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 }
             }
 
-            let sleep = async {
-                match wake_at {
-                    Some(at) => self.runtime.sleep(at.saturating_sub(now_ms)).await,
-                    None => pending().await,
-                }
-            };
+            let sleep = self.sleep(now_ms, wake_at);
             select_biased! {
                 outcome = upkeep_request => {
                     let now_ms = self.runtime.now_ms();
@@ -718,6 +718,17 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 }
                 () = sleep.fuse() => {}
             }
+        }
+    }
+
+    /// Sleeps until the given time, or less long when that is far away.
+    async fn sleep(&self, now_ms: u64, wake_at: Option<u64>) {
+        match wake_at {
+            Some(at) => {
+                let wait_ms = at.saturating_sub(now_ms).min(MAX_SLEEP_MS);
+                self.runtime.sleep(wait_ms).await;
+            }
+            None => pending().await,
         }
     }
 

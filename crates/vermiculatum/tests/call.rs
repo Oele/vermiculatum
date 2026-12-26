@@ -65,6 +65,8 @@ struct World {
     alarms: RefCell<Vec<u64>>,
     reachable: Cell<bool>,
     delayed_events: Cell<bool>,
+    /// Whether requests to schedule our leave get no answer at all.
+    silent: Cell<bool>,
     /// The content of our membership event and when it was sent.
     membership: RefCell<Option<(u64, Value)>>,
     delayed_leave: RefCell<Option<DelayedLeave>>,
@@ -96,6 +98,7 @@ impl World {
             alarms: RefCell::default(),
             reachable: Cell::new(true),
             delayed_events: Cell::new(true),
+            silent: Cell::new(false),
             membership: RefCell::default(),
             delayed_leave: RefCell::default(),
             scheduled: Cell::new(0),
@@ -344,7 +347,13 @@ impl MatrixClient for &World {
             });
             Ok(delay_id)
         });
-        ready(scheduled)
+        let silent = self.silent.get();
+        async move {
+            if silent {
+                std::future::pending::<()>().await;
+            }
+            scheduled
+        }
     }
 
     fn update_delayed_event(
@@ -413,6 +422,8 @@ impl Runtime for &World {
     }
 
     fn sleep(&self, duration_ms: u64) -> impl Future<Output = ()> {
+        // What the timer of a browser can count.
+        assert!(i32::try_from(duration_ms).is_ok(), "asleep {duration_ms}");
         Sleep {
             world: self,
             until: self.now.get() + duration_ms,
@@ -727,6 +738,25 @@ fn a_member_is_gone_once_its_membership_has_lapsed() {
 
     assert!(pass(&world, &mut call, 1_000).is_none());
     assert!(drain(&mut events).contains(&Event::Members(Vec::new())));
+}
+
+#[test]
+fn sleeps_no_longer_than_a_timer_can_count() {
+    let world = World::new();
+    world.silent.set(true);
+    let (handle, mut events, call) = start(&world, None);
+    let mut call = pin!(call);
+    // How long a membership lasts is for its sender to say.
+    let mut them = other("@them:example.com", "THEIRS", world.now.get());
+    them.content["expires"] = json!(u64::MAX);
+    handle.room_state(vec![them]);
+
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    assert!(
+        drain(&mut events)
+            .iter()
+            .any(|e| matches!(e, Event::Members(m) if m.len() == 1))
+    );
 }
 
 #[test]
