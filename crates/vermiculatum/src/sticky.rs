@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::livekit::{self, LivekitTransport};
 use crate::member::Member;
+use crate::surplus::surplus;
 use crate::{Slot, Transport};
 
 /// The MSC-prefixed type for sticky membership events.
@@ -62,6 +63,12 @@ impl EventType {
 
 /// The longest an event stays sticky, whatever it asks for.
 pub const MAX_STICKY_MS: u64 = 60 * 60 * 1000;
+
+/// How many events a [`StickyMap`] keeps, and how many of those may be of
+/// one user. That is every membership in the last hour, of each device,
+/// also those that ended.
+const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES_OF_USER: usize = 64;
 
 /// A sticky event as it came from the homeserver.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +128,8 @@ impl StickyEvent {
 }
 
 /// The sticky events of one type in one room that count: for every sender
-/// and sticky key the one that its homeserver means to expire last.
+/// and sticky key the one that its homeserver means to expire last. Of a
+/// user with very many only the last ones count.
 #[derive(Clone, Debug, Default)]
 pub struct StickyMap {
     entries: HashMap<(String, String), StickyEvent>,
@@ -129,7 +137,8 @@ pub struct StickyMap {
 
 impl StickyMap {
     /// Takes in an event. Returns whether it counts now, which it does not
-    /// when it has no sticky key or loses to the event already there.
+    /// when it has no sticky key, loses to the event already there or is
+    /// older than the many that its sender has.
     pub fn insert(&mut self, event: StickyEvent) -> bool {
         let Some(sticky_key) = event.sticky_key() else {
             return false;
@@ -144,8 +153,14 @@ impl StickyMap {
         {
             return false;
         }
-        self.entries.insert(key, event);
-        true
+        self.entries.insert(key.clone(), event);
+        let entries = self.entries.iter();
+        let entries = entries.map(|(key, event)| (key, &*event.sender, event.origin_server_ts));
+        let oldest = surplus(&entries, &key.0, MAX_ENTRIES_OF_USER, MAX_ENTRIES).cloned();
+        if let Some(oldest) = &oldest {
+            self.entries.remove(oldest);
+        }
+        oldest != Some(key)
     }
 
     /// Forgets an event that was redacted, if it is the one that counts.
@@ -514,6 +529,30 @@ mod tests {
             },
             "sticky_key": member_id,
         })
+    }
+
+    #[test]
+    fn nobody_can_fill_the_call() {
+        let mut roster = Roster::default();
+        roster.insert(event("$bob", "@bob:x", 1, 1_000_000, join("bob")));
+        for n in 0..1_000 {
+            let content = join(&format!("eve{n}"));
+            roster.insert(event(
+                &format!("$eve{n}"),
+                "@eve:elsewhere",
+                2 + n,
+                1_000_000,
+                content,
+            ));
+        }
+        let members = roster.members(&Slot::room_call(), 2_000);
+        assert_eq!(members.len(), 1 + MAX_ENTRIES_OF_USER);
+        assert_eq!(members[0].user_id, "@bob:x");
+        // Of one user the last ones stay, and one from before stays out.
+        assert_eq!(members[1].event_id, "$eve936");
+        let old = event("$old", "@eve:elsewhere", 5, 1_000_000, join("old"));
+        assert!(!roster.map.insert(old));
+        assert_eq!(roster.members(&Slot::room_call(), 2_000), members);
     }
 
     #[test]

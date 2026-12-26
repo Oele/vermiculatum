@@ -43,6 +43,7 @@ use vermiculatum::call::{self, Config, Events, Handle, Runtime};
 use vermiculatum::livekit::{self, LivekitTransport, TokenRequest};
 use vermiculatum::room_state::{self, MemberEvent};
 use vermiculatum::sticky::{self, StickyEvent, Unreadable};
+use vermiculatum::surplus::surplus;
 use vermiculatum::{ClientError, ErrorKind, MatrixClient, Member, Slot, Transport, keys};
 
 pub use vermiculatum::Format;
@@ -446,6 +447,12 @@ const ENCRYPTED: &str = "m.room.encrypted";
 const LISTEN_ANEW: Duration = Duration::from_secs(10);
 const LISTEN_PAUSE: Duration = Duration::from_millis(100);
 
+/// How many sticky events to keep that we cannot read, and how many of
+/// those may be of one user. Anyone in the room can send them, so none may
+/// take the room of others.
+const MAX_UNREAD: usize = 256;
+const MAX_UNREAD_OF_USER: usize = 16;
+
 impl SyncStickyEvent {
     /// When the event stops being sticky by our clock, if it is sticky at
     /// all. What the homeserver says is left of it counts. Where it does
@@ -607,6 +614,19 @@ impl StickyFeed {
         self.unread.lock().expect("no panic while this is held")
     }
 
+    /// Keeps an event that cannot be read, for which another may have to go.
+    fn keep(&self, unread: Unread) {
+        let sender = unread.about.sender.clone();
+        let mut all = self.unread();
+        all.insert(unread.about.event_id.clone(), unread);
+        let events = all.values().map(|unread| &unread.about);
+        let events = events.map(|e| (&e.event_id, &*e.sender, e.origin_server_ts));
+        let oldest = surplus(&events, &sender, MAX_UNREAD_OF_USER, MAX_UNREAD).cloned();
+        if let Some(oldest) = oldest {
+            all.remove(&oldest);
+        }
+    }
+
     /// Takes sticky events as the homeserver gave them, encrypted or not.
     async fn take(&self, events: Vec<Value>) {
         let now_ms = SdkRuntime.now_ms();
@@ -619,7 +639,7 @@ impl StickyFeed {
                 Read::Encrypted(unread) => {
                     sessions.insert(unread.session_id.clone());
                     senders.insert(unread.about.sender.clone());
-                    self.unread().insert(unread.about.event_id.clone(), unread);
+                    self.keep(unread);
                 }
                 Read::Neither => {}
             }

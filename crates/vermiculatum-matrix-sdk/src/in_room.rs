@@ -18,6 +18,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tracing::debug;
 use vermiculatum::call::Handle;
 use vermiculatum::room_state::MemberEvent;
+use vermiculatum::surplus::surplus;
 
 use crate::lock;
 
@@ -29,6 +30,21 @@ const LIST_WAIT: Duration = Duration::from_secs(10);
 /// The least time between two attempts to get the list, and the most.
 const LIST_PAUSE: Duration = Duration::from_secs(2);
 const MAX_LIST_PAUSE: Duration = Duration::from_secs(60);
+
+/// How many membership events in the state of the room to go by, and how
+/// many of those may be of one user. Every device that ever was in a call
+/// here may have left one.
+const MAX_STATE: usize = 4096;
+const MAX_STATE_OF_USER: usize = 64;
+
+/// Makes room after an event of `sender` was added.
+fn drop_surplus(state: &mut HashMap<String, MemberEvent>, sender: &str) {
+    let events = state.iter();
+    let events = events.map(|(key, event)| (key, &*event.sender, event.origin_server_ts));
+    if let Some(oldest) = surplus(&events, sender, MAX_STATE_OF_USER, MAX_STATE).cloned() {
+        state.remove(&oldest);
+    }
+}
 
 /// Tells a call the memberships in the state of its room, and which of the
 /// users with a membership in either format are not in the room.
@@ -70,7 +86,12 @@ impl InRoom {
 
     /// Takes in a membership event that sync brought.
     pub async fn state_event(&self, state_key: String, event: MemberEvent) {
-        lock(&self.state).insert(state_key, event);
+        {
+            let sender = event.sender.clone();
+            let mut state = lock(&self.state);
+            state.insert(state_key, event);
+            drop_surplus(&mut state, &sender);
+        }
         self.tell().await;
     }
 
@@ -79,7 +100,9 @@ impl InRoom {
     pub fn earlier_state(&self, events: Vec<(String, MemberEvent)>) {
         let mut state = lock(&self.state);
         for (state_key, event) in events {
+            let sender = event.sender.clone();
             state.entry(state_key).or_insert(event);
+            drop_surplus(&mut state, &sender);
         }
     }
 

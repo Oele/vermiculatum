@@ -431,3 +431,29 @@ async fn a_late_key_is_found_after_the_client_started_over() {
 async fn a_late_key_is_found_when_something_holds_on_to_what_was_before() {
     finds_a_late_key(true).await;
 }
+
+#[tokio::test]
+async fn nobody_can_fill_the_call() {
+    let there = [BOB, CAROL].map(|user| room_member(user, "join"));
+    let world = World::new("11", there.to_vec()).await;
+    let mut call = world.join(false).await;
+    let many = |user: &str, n: u64| {
+        let mut state = in_state(user);
+        state["event_id"] = format!("$state{n}{user}").into();
+        state["state_key"] = format!("_{user}_PHONE{n}_m.call").into();
+        state["content"]["device_id"] = format!("PHONE{n}").into();
+        let mut sticky = sticky(user);
+        sticky["event_id"] = format!("$sticky{n}{user}").into();
+        sticky["content"]["sticky_key"] = format!("id{n}").into();
+        sticky["content"]["member"]["id"] = format!("id{n}").into();
+        sticky["content"]["member"]["device_id"] = format!("TABLET{n}").into();
+        [state, sticky]
+    };
+    let mut events = many(BOB, 0).to_vec();
+    events.extend((0..200).flat_map(|n| many(CAROL, n)));
+    world.sync(vec![], events, false).await;
+
+    // As many of Carol as a user can have in each format.
+    let there = [vec![BOB; 2], vec![CAROL; 2 * 64]].concat();
+    settles_on(&mut call, &there).await;
+}

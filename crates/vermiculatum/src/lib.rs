@@ -27,6 +27,8 @@ pub mod notification;
 pub mod room_state;
 mod slot;
 pub mod sticky;
+#[doc(hidden)] // For the other crates here.
+pub mod surplus;
 mod transport;
 pub mod upkeep;
 

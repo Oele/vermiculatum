@@ -31,6 +31,7 @@ use base64::engine::general_purpose::{
 use serde_json::{Value, json};
 
 use crate::client::Device;
+use crate::surplus::surplus;
 use crate::{Member, Slot, sticky};
 
 /// The type of the to-device message that carries a key, as deployed
@@ -367,30 +368,13 @@ impl KeyManager {
     /// membership it belongs to is kept, but not without bound: what goes is
     /// the oldest of whoever has the most waiting.
     fn drop_surplus(&mut self, sender: &str) {
-        let mut waiting: Vec<(&str, usize)> = Vec::new();
-        for key in self.received.iter().filter(|key| !key.delivered) {
-            match waiting.iter_mut().find(|(user, _)| *user == key.user_id) {
-                Some((_, count)) => *count += 1,
-                None => waiting.push((&key.user_id, 1)),
-            }
+        let waiting = self.received.iter().zip(0..);
+        let waiting = waiting.filter(|(key, _)| !key.delivered);
+        let waiting = waiting.map(|(key, n)| (n, &*key.user_id, n));
+        let oldest = surplus(&waiting, sender, MAX_UNMATCHED_OF_USER, MAX_UNMATCHED);
+        if let Some(n) = oldest.and_then(|n: u64| usize::try_from(n).ok()) {
+            self.received.remove(n);
         }
-        let of_sender = waiting.iter().find(|(user, _)| *user == sender);
-        let total: usize = waiting.iter().map(|(_, count)| count).sum();
-        let user = if of_sender.is_some_and(|(_, count)| *count > MAX_UNMATCHED_OF_USER) {
-            sender
-        } else if total > MAX_UNMATCHED {
-            let most = waiting.iter().map(|(_, count)| *count).max();
-            let first = waiting.iter().find(|(_, count)| Some(*count) == most);
-            first.expect("there are unmatched keys").0
-        } else {
-            return;
-        };
-        let oldest = self
-            .received
-            .iter()
-            .position(|key| !key.delivered && key.user_id == user);
-        self.received
-            .remove(oldest.expect("the user has unmatched keys"));
     }
 
     /// Queues the received keys whose member we know for the media layer.
