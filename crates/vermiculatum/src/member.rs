@@ -27,10 +27,11 @@ pub struct Member {
     /// The id the member goes by in key messages and towards the media
     /// backend.
     pub member_id: String,
-    /// When the device joined, in milliseconds.
+    /// When the device joined, in milliseconds, by the homeserver's clock.
     pub created_ts: u64,
     /// The moment the membership stops being valid unless it is renewed, in
-    /// milliseconds.
+    /// milliseconds. One in room state goes by the homeserver's clock, a
+    /// sticky one by ours.
     pub expires_ts: u64,
     /// The transports the member publishes on.
     pub transports: Vec<Transport>,

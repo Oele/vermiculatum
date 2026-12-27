@@ -10,6 +10,8 @@
 //! own device first. `SLOT` set to `open` or `closed` has it open or close
 //! the slot of the call before it joins, which takes the right to. With
 //! `JOIN_AFTER` it waits that many seconds in the room before joining.
+//! `HOMESERVER_AHEAD` is for a device whose clock is wrong: how many seconds
+//! that of the homeserver is ahead of it, less than zero where it is behind.
 
 #![recursion_limit = "256"]
 
@@ -23,7 +25,7 @@ use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
 use matrix_sdk::ruma::api::client::uiaa;
 use vermiculatum::Slot;
-use vermiculatum::call::Event;
+use vermiculatum::call::{Event, HomeserverClock};
 use vermiculatum::notification::Kind;
 use vermiculatum_matrix_sdk::{KeyTrust, Trust};
 
@@ -86,6 +88,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if env::var_os("STICKY").is_some() {
         config.membership = vermiculatum::Format::Sticky;
+    }
+    if let Ok(ahead) = env::var("HOMESERVER_AHEAD") {
+        let ahead_ms = ahead.parse::<i64>()?.saturating_mul(1000);
+        config.homeserver_clock = HomeserverClock::ahead_by(move || ahead_ms);
     }
     match env::var("SLOT").as_deref() {
         Ok("open") => vermiculatum_matrix_sdk::open_slot(&room, &Slot::room_call(), false).await?,

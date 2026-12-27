@@ -190,7 +190,8 @@ struct Held {
     sent_at: u64,
     /// The ID of the event as last sent, if the homeserver said.
     event_id: Option<String>,
-    /// When the room says it started, once we have seen that.
+    /// When the room says it started, once we have seen that, by the
+    /// homeserver's clock.
     created_ts: Option<u64>,
     /// Whether we have seen it in the room.
     seen: bool,
@@ -237,6 +238,8 @@ pub struct Upkeep {
     leaving: bool,
     failure: Option<ErrorKind>,
     finished: bool,
+    /// How far the homeserver's clock is ahead of ours.
+    homeserver_ahead_ms: i64,
 }
 
 impl Upkeep {
@@ -274,6 +277,7 @@ impl Upkeep {
             leaving: false,
             failure: None,
             finished: false,
+            homeserver_ahead_ms: 0,
         }
     }
 
@@ -290,6 +294,21 @@ impl Upkeep {
         let mut upkeep = Self::new(config, user_id, device_id, slot, transports);
         upkeep.sticky_member_id = Some(member_id.into());
         upkeep
+    }
+
+    /// Tells the machine by how many milliseconds the homeserver's clock is
+    /// ahead of ours, less than zero where it is behind. A membership in room
+    /// state is dated by that clock; all else here goes by ours.
+    pub fn homeserver_is_ahead_by(&mut self, ahead_ms: i64) {
+        self.homeserver_ahead_ms = ahead_ms;
+    }
+
+    /// When the membership started, by the homeserver's clock: what the room
+    /// says, or else what it is likely to say.
+    fn started_at(&self, held: &Held) -> u64 {
+        let joined_at = held.joined_at;
+        held.created_ts
+            .unwrap_or_else(|| joined_at.saturating_add_signed(self.homeserver_ahead_ms))
     }
 
     /// The format the membership is sent in, which says how to carry out
@@ -314,15 +333,15 @@ impl Upkeep {
         }
     }
 
-    /// When the membership stops counting unless it is sent again. In room
-    /// state that is counted from when it started, as a sticky event from
-    /// when it was last sent.
+    /// When the membership stops counting unless it is sent again, by our
+    /// clock. In room state that is counted from when it started, as a sticky
+    /// event from when it was last sent.
     fn lapses_at(&self, held: &Held) -> u64 {
         if self.sticky_member_id.is_some() {
             held.sent_at + self.period_ms()
         } else {
-            let started = held.created_ts.unwrap_or(held.joined_at);
-            started + self.period_ms() * held.periods
+            let lapses_at = self.started_at(held) + self.period_ms() * held.periods;
+            lapses_at.saturating_add_signed(self.homeserver_ahead_ms.saturating_neg())
         }
     }
 
@@ -487,7 +506,7 @@ impl Upkeep {
                 _ => (Sent::Join, self.membership(None, 1)),
             });
         };
-        let started = held.created_ts.unwrap_or(held.joined_at);
+        let started = self.started_at(held);
         let renew_at = self
             .lapses_at(held)
             .saturating_sub(self.config.expiry_headroom_ms);

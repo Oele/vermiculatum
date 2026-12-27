@@ -200,13 +200,15 @@ impl Membership {
         }
     }
 
-    /// The moment the membership stops being valid, in milliseconds.
+    /// The moment the membership stops being valid, in milliseconds, by the
+    /// clock of the homeserver.
     pub fn expires_ts(&self) -> u64 {
         self.created_ts
             .saturating_add(self.content.expires.unwrap_or(DEFAULT_EXPIRES_MS))
     }
 
-    /// Whether the membership has lapsed, going by our own clock.
+    /// Whether the membership has lapsed at `now_ms`, which is best what time
+    /// it is by the homeserver's clock.
     pub fn is_expired(&self, now_ms: u64) -> bool {
         self.expires_ts() <= now_ms
     }
@@ -244,7 +246,8 @@ impl Membership {
 
 /// The devices that are in a slot at `now_ms`, longest in the call first,
 /// given the membership events of the room. Events that cannot be read count
-/// as not joined.
+/// as not joined. As in [`Membership::is_expired`], `now_ms` is best by the
+/// homeserver's clock.
 pub fn memberships<'a>(
     events: impl IntoIterator<Item = &'a MemberEvent>,
     slot: &Slot,

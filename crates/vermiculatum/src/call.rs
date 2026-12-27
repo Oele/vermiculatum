@@ -8,8 +8,10 @@
 //! layer need to know.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
+use std::sync::Arc;
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::future::{Either, Fuse, FutureExt, select};
@@ -33,6 +35,63 @@ pub trait Runtime {
 
     /// Completes after the given number of milliseconds.
     fn sleep(&self, duration_ms: u64) -> impl Future<Output = ()>;
+}
+
+/// How far the homeserver's clock is ahead of the device's, for a device whose
+/// own is wrong.
+///
+/// When someone joined, and until when that holds, is told by the clock of
+/// the homeserver. On a device whose clock is hours ahead everybody in the
+/// call would seem gone, and on one whose clock is hours behind our own
+/// membership would be renewed too late. Without this the two clocks are
+/// taken to agree.
+#[derive(Clone, Default)]
+pub struct HomeserverClock(Option<Arc<dyn Fn() -> i64 + Send + Sync>>);
+
+impl HomeserverClock {
+    /// `ahead_ms` tells by how many milliseconds the homeserver's clock is
+    /// ahead of [`Runtime::now_ms`], less than zero where it is behind. It is
+    /// asked time and again, so it may learn better during the call, or say
+    /// something else once the device's clock was set.
+    pub fn ahead_by(ahead_ms: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(ahead_ms)))
+    }
+
+    fn ahead_ms(&self) -> i64 {
+        self.0.as_ref().map_or(0, |ahead_ms| ahead_ms())
+    }
+}
+
+impl fmt::Debug for HomeserverClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ahead_ms = self.0.as_ref().map(|ahead_ms| ahead_ms());
+        f.debug_tuple("HomeserverClock").field(&ahead_ms).finish()
+    }
+}
+
+/// What time it is, by the device's clock and by the homeserver's.
+#[derive(Clone, Copy)]
+struct Now {
+    /// By the device's, which our own timers go by.
+    here: u64,
+    ahead_ms: i64,
+}
+
+impl Now {
+    /// By the homeserver's, which membership events are dated by.
+    fn there(self) -> u64 {
+        self.theirs(self.here)
+    }
+
+    /// A moment of the device's clock, by the homeserver's.
+    fn theirs(self, here: u64) -> u64 {
+        here.saturating_add_signed(self.ahead_ms)
+    }
+
+    /// A moment of the homeserver's clock, by the device's.
+    fn ours(self, there: u64) -> u64 {
+        there.saturating_add_signed(self.ahead_ms.saturating_neg())
+    }
 }
 
 /// How to be in a call.
@@ -60,6 +119,9 @@ pub struct Config {
     /// How to hand out media keys, or `None` for a call without media
     /// encryption, which is what a call in an unencrypted room is.
     pub keys: Option<keys::Config>,
+    /// How far the homeserver's clock is ahead of the device's, for an
+    /// application that knows.
+    pub homeserver_clock: HomeserverClock,
 }
 
 impl Config {
@@ -306,6 +368,7 @@ pub fn start<C: MatrixClient, R: Runtime>(
         events: event_sender,
         request_timeout_ms: config.upkeep.request_timeout_ms,
         sticky_event_type: config.sticky_event_type,
+        homeserver_clock: config.homeserver_clock.clone(),
     };
     (handle, events, call.run(config, input_receiver))
 }
@@ -338,15 +401,15 @@ impl Seen {
     }
 
     /// Whether a later event of the sender of some sticky event that cannot
-    /// be read was sent at `since_ms` or after, such as their leave when
-    /// they hang up: then they were there as we came into the call. The
-    /// later event counts whether we can read it or not.
-    fn unreadable_overtaken_since(&self, since_ms: u64, now_ms: u64) -> bool {
+    /// be read was sent at `since_ms` or after, by the device's clock, such
+    /// as their leave when they hang up: then they were there as we came
+    /// into the call. The later event counts whether we can read it or not.
+    fn unreadable_overtaken_since(&self, since_ms: u64, now: Now) -> bool {
         self.unreadable.iter().any(|event| {
             event.sticky_until > since_ms
                 && self
-                    .last_after(event, now_ms)
-                    .is_some_and(|at| at >= since_ms)
+                    .last_after(event, now.here)
+                    .is_some_and(|at| at >= now.theirs(since_ms))
         })
     }
 
@@ -397,7 +460,7 @@ struct Announcement {
     intent: Option<String>,
     /// Until when to wait for what cannot be read yet, once we got to that.
     hold_until: Option<u64>,
-    /// When the call started.
+    /// When the call started, by the device's clock.
     since_ms: u64,
     /// Those we saw in the call besides us while waiting to tell the room.
     others: Vec<Other>,
@@ -415,6 +478,7 @@ struct Announcement {
 }
 
 impl Announcement {
+    /// `now_ms` is by the device's clock, as are the other times here.
     fn new(kind: notification::Kind, upkeep: &upkeep::Config, now_ms: u64) -> Self {
         Self {
             kind,
@@ -457,13 +521,13 @@ impl Announcement {
     /// not know. One whose membership ended before ours started is what is
     /// left of an earlier call, which the client may have learnt of only
     /// after its join.
-    fn others_were_there(&mut self, others: &[&Member], seen: &Seen) -> bool {
+    fn others_were_there(&mut self, others: &[&Member], seen: &Seen, now: Now) -> bool {
         for member in others {
             if !self.others.iter().any(|o| o.event_id == member.event_id) {
                 self.others.push(Other::new(member, seen));
             }
         }
-        let since_ms = self.since_ms;
+        let since_ms = now.theirs(self.since_ms);
         let mut were_there = false;
         self.others.retain(|other| {
             if others
@@ -516,14 +580,14 @@ struct Own {
 impl Own {
     /// The sticky event we just sent, as far as we know it. It counts at
     /// once: the homeserver may hand it back late, or only to others.
-    fn sent(&self, (event_id, content): (String, Value), now_ms: u64) -> StickyEvent {
+    fn sent(&self, (event_id, content): (String, Value), now: Now) -> StickyEvent {
         StickyEvent {
             event_id,
             event_type: self.sticky_event_type,
             sender: self.device.user_id.clone(),
-            origin_server_ts: now_ms,
+            origin_server_ts: now.there(),
             sticky_duration_ms: sticky::MAX_STICKY_MS,
-            sticky_until: now_ms + sticky::MAX_STICKY_MS,
+            sticky_until: now.here + sticky::MAX_STICKY_MS,
             content,
         }
     }
@@ -547,6 +611,7 @@ struct Call<C, R> {
     events: UnboundedSender<Event>,
     request_timeout_ms: u64,
     sticky_event_type: sticky::EventType,
+    homeserver_clock: HomeserverClock,
 }
 
 impl<C: MatrixClient, R: Runtime> Call<C, R> {
@@ -627,10 +692,12 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         let mut key_request = pin!(Fuse::terminated());
         let mut notification_request = pin!(Fuse::terminated());
         loop {
-            let now_ms = self.runtime.now_ms();
+            let now = self.now();
+            let now_ms = now.here;
+            upkeep.homeserver_is_ahead_by(now.ahead_ms);
 
             // Memberships lapse by themselves, so look at them every time.
-            let current = self.members(&mut seen, now_ms);
+            let current = self.members(&mut seen, now);
             if current != members {
                 if upkeep.is_joined() && self.someone_joined(&members, &current, own, format) {
                     debug!("someone joined: sending our membership again");
@@ -651,13 +718,16 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 None => upkeep.own_membership_missing(),
             }
             let ours = ours.filter(|ours| upkeep.own_event_id() == Some(&ours.event_id));
-            let content =
-                self.announcement(&mut announcement, &members, ours, &upkeep, &seen, now_ms);
+            let content = self.announcement(&mut announcement, &members, ours, &upkeep, &seen, now);
             if let Some((content, transaction_id)) = content {
                 notification_request.set(self.notify(content, transaction_id).fuse());
             }
             let held = announcement.as_ref().and_then(|a| a.wake_at(now_ms));
-            let mut wake_at = members.iter().map(|member| member.expires_ts).min();
+            let lapses_at = |member: &Member| match member.format {
+                Format::RoomState => now.ours(member.expires_ts),
+                Format::Sticky => member.expires_ts,
+            };
+            let mut wake_at = members.iter().map(lapses_at).min();
             let mut wake_by = |at: Option<u64>| wake_at = wake_at.min(at).or(wake_at).or(at);
             wake_by(held);
 
@@ -691,12 +761,12 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             let sleep = self.sleep(now_ms, wake_at);
             select_biased! {
                 outcome = upkeep_request => {
-                    let now_ms = self.runtime.now_ms();
+                    let now = self.now();
                     let outcome = outcome.map(|(response, sent)| {
-                        seen.roster.extend(sent.map(|sent| own.sent(sent, now_ms)));
+                        seen.roster.extend(sent.map(|sent| own.sent(sent, now)));
                         response
                     });
-                    upkeep.handle(now_ms, outcome);
+                    upkeep.handle(now.here, outcome);
                 }
                 undelivered = key_request => {
                     if let Some(keys) = &mut keys {
@@ -718,6 +788,13 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 }
                 () = sleep.fuse() => {}
             }
+        }
+    }
+
+    fn now(&self) -> Now {
+        Now {
+            here: self.runtime.now_ms(),
+            ahead_ms: self.homeserver_clock.ahead_ms(),
         }
     }
 
@@ -793,9 +870,9 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         }
     }
 
-    /// The devices in the call at `now_ms`, longest in the call first. A
-    /// device with a membership in both formats counts by its sticky one.
-    fn members(&self, seen: &mut Seen, now_ms: u64) -> Vec<Member> {
+    /// The devices in the call now, longest in the call first. A device with
+    /// a membership in both formats counts by its sticky one.
+    fn members(&self, seen: &mut Seen, now: Now) -> Vec<Member> {
         let Seen {
             roster,
             slot_state,
@@ -803,11 +880,11 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             absent,
             ..
         } = seen;
-        let mut members = roster.members(&self.slot, now_ms);
+        let mut members = roster.members(&self.slot, now.here);
         if *slot_state == SlotState::Closed {
             members.clear();
         }
-        let in_state = room_state::memberships(&*room_state, &self.slot, now_ms);
+        let in_state = room_state::memberships(&*room_state, &self.slot, now.there());
         let sticky = members.len();
         for member in in_state.into_iter().map(Member::from) {
             let same = |m: &Member| m.user_id == member.user_id && m.device_id == member.device_id;
@@ -843,8 +920,9 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
         ours: Option<&Member>,
         upkeep: &Upkeep,
         seen: &Seen,
-        now_ms: u64,
+        now: Now,
     ) -> Option<(Notification, String)> {
+        let now_ms = now.here;
         let waiting = announcement.as_mut()?;
         let since_ms = waiting.since_ms;
         let (user_id, device_id) = (self.client.user_id(), self.client.device_id());
@@ -852,11 +930,12 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
             .iter()
             .filter(|member| member.user_id != user_id || member.device_id != device_id)
             .collect();
-        if waiting.others_were_there(&others, seen)
-            || seen.unreadable_overtaken_since(since_ms, now_ms)
+        let started_at = now.theirs(since_ms);
+        if waiting.others_were_there(&others, seen, now)
+            || seen.unreadable_overtaken_since(since_ms, now)
             || seen
                 .roster
-                .left_since(&self.slot, &self.member_id, since_ms, now_ms)
+                .left_since(&self.slot, &self.member_id, started_at, now_ms)
         {
             debug!("not telling the room: others were in the call with us");
             *announcement = None;
@@ -897,7 +976,7 @@ impl<C: MatrixClient, R: Runtime> Call<C, R> {
                 waiting.kind,
                 waiting.intent.clone(),
                 &ours.event_id,
-                now_ms,
+                now.there(),
             )
         };
         Some((notification, waiting.transaction_id.clone()))

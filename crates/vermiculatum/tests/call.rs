@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use futures_util::{FutureExt, StreamExt};
 use serde_json::{Value, json};
-use vermiculatum::call::{self, Config, Event, Events, Handle, Runtime};
+use vermiculatum::call::{self, Config, Event, Events, Handle, HomeserverClock, Runtime};
 use vermiculatum::keys::{self, MediaKey};
 use vermiculatum::room_state::MemberEvent;
 use vermiculatum::sticky::{self, Roster, StickyEvent, Unreadable};
@@ -60,7 +60,10 @@ enum Answer {
 
 /// The clock, and the homeserver as far as it concerns our device.
 struct World {
+    /// What time it is, which the homeserver knows.
     now: Cell<u64>,
+    /// How far the clock of our device is ahead of that, in milliseconds.
+    device_ahead_ms: Cell<i64>,
     /// When the sleepers that are waiting want to be woken.
     alarms: RefCell<Vec<u64>>,
     reachable: Cell<bool>,
@@ -95,6 +98,7 @@ impl World {
     fn new() -> Self {
         Self {
             now: Cell::new(1_000_000),
+            device_ahead_ms: Cell::new(0),
             alarms: RefCell::default(),
             reachable: Cell::new(true),
             delayed_events: Cell::new(true),
@@ -418,7 +422,8 @@ impl Future for Sleep<'_> {
 
 impl Runtime for &World {
     fn now_ms(&self) -> u64 {
-        self.now.get()
+        let now = self.now.get();
+        now.saturating_add_signed(self.device_ahead_ms.get())
     }
 
     fn sleep(&self, duration_ms: u64) -> impl Future<Output = ()> {
@@ -1346,6 +1351,158 @@ fn rings_when_the_room_state_leave_of_an_earlier_call_comes_late() {
     handle.room_state(world.room_state(&[left]));
     assert!(pass(&world, &mut call, 60_000).is_none());
     assert_eq!(world.room_events.borrow().len(), 1);
+}
+
+/// Starts a call on a device whose clock is that much ahead, in an application
+/// that knows.
+fn start_with_a_wrong_clock(
+    world: &World,
+    device_ahead_ms: i64,
+    config: Config,
+) -> (
+    Handle,
+    Events,
+    impl Future<Output = Result<(), call::Error<Refused>>>,
+) {
+    // Late enough for a device whose clock is hours behind.
+    world.now.set(1_000_000_000);
+    world.device_ahead_ms.set(device_ahead_ms);
+    let config = Config {
+        homeserver_clock: HomeserverClock::ahead_by(move || -device_ahead_ms),
+        ..config
+    };
+    let slot = Slot::room_call();
+    call::start(world, world, ROOM.to_owned(), slot, false, config)
+}
+
+const HOUR_MS: i64 = 60 * 60 * 1000;
+
+#[test]
+fn sees_the_others_on_a_device_whose_clock_is_hours_ahead() {
+    let world = World::new();
+    let config = Config {
+        keys: Some(keys::Config::default()),
+        ..Config::default()
+    };
+    let (handle, mut events, call) = start_with_a_wrong_clock(&world, 5 * HOUR_MS, config);
+    let mut call = pin!(call);
+    assert!(pass(&world, &mut call, 1_000).is_none());
+    let mut them = other("@them:example.com", "THEIRS", world.now.get());
+    them.content["expires"] = json!(600_000);
+    handle.room_state(world.room_state(&[them]));
+    assert!(pass(&world, &mut call, 599_000).is_none());
+    let seen = drain(&mut events);
+    let users = |members: &Vec<Member>| -> Vec<String> {
+        members.iter().map(|m| m.user_id.clone()).collect()
+    };
+    let last = member_lists(&seen).last().map(|members| users(members));
+    assert_eq!(last.unwrap(), [ME, "@them:example.com"]);
+    assert_eq!(world.key_messages.borrow().len(), 1);
+
+    // They are gone when their membership lapses, not hours after.
+    assert!(pass(&world, &mut call, 2_000).is_none());
+    let seen = drain(&mut events);
+    let last = member_lists(&seen).last().map(|members| users(members));
+    assert_eq!(last.unwrap(), [ME]);
+}
+
+#[test]
+fn renews_the_membership_in_time_on_a_device_whose_clock_is_wrong() {
+    for device_ahead_ms in [-2 * HOUR_MS, 0, 2 * HOUR_MS] {
+        let world = World::new();
+        let config = Config::default();
+        let (handle, mut events, call) = start_with_a_wrong_clock(&world, device_ahead_ms, config);
+        let mut call = pin!(call);
+        assert!(pass(&world, &mut call, 1_000).is_none());
+        let joined_at = world.membership.borrow().as_ref().unwrap().0;
+        for _ in 0..9 * 60 * 20 {
+            handle.room_state(world.room_state(&[]));
+            assert!(pass(&world, &mut call, 3_000).is_none());
+            // To everyone it has been one membership all along.
+            let (_, content) = world.membership.borrow().clone().unwrap();
+            let started = content["created_ts"].as_u64().unwrap_or(joined_at);
+            let lapses_at = started + content["expires"].as_u64().unwrap();
+            assert_eq!(started, joined_at, "{device_ahead_ms}");
+            assert!(lapses_at > world.now.get(), "{device_ahead_ms}");
+        }
+        let (_, content) = world.membership.borrow().clone().unwrap();
+        assert_eq!(content["expires"], 3 * 4 * HOUR_MS);
+        assert!(
+            member_lists(&drain(&mut events))
+                .iter()
+                .all(|members| members.len() == 1)
+        );
+    }
+}
+
+/// How often the room is told of a call on a device whose clock is that much
+/// ahead, when someone hung up so long after it started, or before.
+fn rings_beside_a_leave(device_ahead_ms: i64, format: Format, left_after_ms: i64) -> usize {
+    let world = World::new();
+    let config = Config {
+        membership: format,
+        notify: Some(vermiculatum::notification::Kind::Ring),
+        ..Config::default()
+    };
+    let (handle, _events, call) = start_with_a_wrong_clock(&world, device_ahead_ms, config);
+    let mut call = pin!(call);
+    let started = world.now.get();
+    let left_at = started.saturating_add_signed(left_after_ms);
+    let user = "@them:example.com";
+    match format {
+        Format::Sticky => {
+            let (mut join, mut leave) = earlier_call(user, "THEIRS", started);
+            leave.origin_server_ts = left_at;
+            for event in [&mut join, &mut leave] {
+                let until = event.origin_server_ts + sticky::MAX_STICKY_MS;
+                event.sticky_until = until.saturating_add_signed(device_ahead_ms);
+            }
+            before_joining(&world, &handle, &mut call, vec![join]);
+            handle.sticky_events(vec![leave]);
+        }
+        Format::RoomState => {
+            let them = other(user, "THEIRS", started - 60_000);
+            for _ in 0..2 {
+                handle.room_state(world.room_state(std::slice::from_ref(&them)));
+                assert!(pass(&world, &mut call, 1_000).is_none());
+            }
+            let left = MemberEvent {
+                event_id: "$them-left".to_owned(),
+                origin_server_ts: left_at,
+                content: json!({}),
+                ..them
+            };
+            handle.room_state(world.room_state(&[left]));
+        }
+    }
+    assert!(pass(&world, &mut call, 60_000).is_none());
+    let room_events = world.room_events.borrow();
+    for (_, notification) in room_events.iter() {
+        // What it says of when it was sent is right to whoever gets it.
+        let sent = notification["sender_ts"].as_u64().unwrap();
+        assert!((started..started + 60_000).contains(&sent), "{sent}");
+    }
+    room_events.len()
+}
+
+#[test]
+fn rings_when_calling_back_at_once_on_a_device_whose_clock_is_wrong() {
+    for format in [Format::Sticky, Format::RoomState] {
+        for device_ahead_ms in [-13_000, 0, 13_000, 5 * HOUR_MS] {
+            // Someone hung up five seconds before we called: an earlier call.
+            assert_eq!(
+                rings_beside_a_leave(device_ahead_ms, format, -5_000),
+                1,
+                "{format:?} {device_ahead_ms}"
+            );
+            // Someone hung up after we came in: they were in the call with us.
+            assert_eq!(
+                rings_beside_a_leave(device_ahead_ms, format, 1_500),
+                0,
+                "{format:?} {device_ahead_ms}"
+            );
+        }
+    }
 }
 
 fn start_sticky(
