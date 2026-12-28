@@ -4,12 +4,14 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::room_id;
 use serde_json::json;
-use vermiculatum::call::Config;
+use vermiculatum::call::{Config, Event};
+use vermiculatum::upkeep::Status;
 use vermiculatum::{ClientError, ErrorKind, Slot};
 use vermiculatum_matrix_sdk::{Call, Error, Format, join};
 use wiremock::matchers::{method, path, path_regex};
@@ -161,4 +163,63 @@ async fn a_homeserver_that_stays_unable_is_given_up_on() {
     let error = call.own_sfu().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Transient);
     assert!(asked.elapsed().as_secs() < 10);
+}
+
+/// An application is not held up while it asks: what happens in the call
+/// goes on coming in, and the user can leave.
+#[tokio::test]
+async fn a_call_goes_on_and_can_be_left_while_its_sfu_is_asked_for() {
+    let server = MockServer::start().await;
+    let mut call = call(&server).await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN))
+        .respond_with(unreachable())
+        .mount(&server)
+        .await;
+    let sfus = call.sfus();
+    let asking = tokio::spawn(async move { sfus.own_sfu().await });
+    let soon = Duration::from_secs(5);
+    tokio::time::timeout(soon, async {
+        while !matches!(
+            call.events().next().await.expect("the call is still on"),
+            Event::Status(Status::Joined)
+        ) {}
+        call.leave().await.unwrap();
+    })
+    .await
+    .expect("nothing waits for the token");
+    assert!(!asking.is_finished());
+    asking.abort();
+}
+
+/// Only the call itself keeps us in it.
+#[tokio::test]
+async fn a_call_that_is_dropped_is_left_though_its_sfus_are_kept() {
+    let server = MockServer::start().await;
+    let mut call = call(&server).await;
+    while !matches!(
+        call.events().next().await.expect("the call is still on"),
+        Event::Status(Status::Joined)
+    ) {}
+    let sfus = call.sfus();
+    let before = memberships(&server).await;
+    drop(call);
+    let left = async {
+        while memberships(&server).await == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), left)
+        .await
+        .expect("the call is left");
+    drop(sfus);
+}
+
+/// How many times the homeserver was sent a membership of the call.
+async fn memberships(server: &MockServer) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    let sent = requests
+        .iter()
+        .filter(|request| request.method == "PUT" && request.url.path().contains("rtc.member"));
+    sent.count()
 }

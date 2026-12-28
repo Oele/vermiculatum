@@ -12,6 +12,7 @@ mod client;
 #[path = "../tests/common/mod.rs"]
 mod common;
 mod in_room;
+mod sfu;
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::ready;
@@ -40,17 +41,17 @@ use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tracing::{debug, warn};
 use vermiculatum::call::{self, Config, Events, Handle, Runtime};
-use vermiculatum::livekit::{self, LivekitTransport, TokenRequest};
 use vermiculatum::room_state::{self, MemberEvent};
 use vermiculatum::sticky::{self, StickyEvent, Unreadable};
 use vermiculatum::surplus::surplus;
-use vermiculatum::{ClientError, ErrorKind, MatrixClient, Member, Slot, Transport, keys};
+use vermiculatum::{MatrixClient, Member, Slot, keys};
 
 pub use vermiculatum::Format;
 pub use vermiculatum::sticky::EventType as StickyEventType;
 
 pub use client::{Error, SdkClient};
 pub use matrix_sdk_base::crypto::CollectStrategy;
+pub use sfu::{SfuAccess, Sfus};
 
 use in_room::InRoom;
 
@@ -68,14 +69,6 @@ impl Runtime for SdkRuntime {
     }
 }
 
-/// How long after a homeserver could not say how to get into our own SFU it
-/// is asked again. Each time after that is twice as long.
-const ASK_AGAIN_AFTER: Duration = Duration::from_millis(500);
-
-/// How long we go on asking. An application may have the user wait for the
-/// answer.
-const ASK_AGAIN_FOR: Duration = Duration::from_secs(8);
-
 /// Why a call ended other than by leaving it.
 pub type CallError = call::Error<Error>;
 
@@ -85,14 +78,7 @@ pub type CallError = call::Error<Error>;
 /// that to be done.
 #[derive(Debug)]
 pub struct Call {
-    client: SdkClient,
-    room_id: String,
-    /// The spelling used by this call's membership and SFU token requests.
-    wire_slot: Slot,
-    transports: Vec<Transport>,
-    /// The token services that the homeservers of members vouch for, by
-    /// server name, as far as we looked.
-    vouched: Mutex<HashMap<String, Vec<String>>>,
+    sfus: Sfus,
     handle: Handle,
     events: Events,
     task: JoinHandle<Result<(), CallError>>,
@@ -113,144 +99,22 @@ impl Call {
         self.handle.member_id()
     }
 
-    /// How to get into the SFU our own media goes to.
-    ///
-    /// There is no call without it. So a homeserver that cannot tell just
-    /// then, as while it restarts, is asked again for some seconds before
-    /// this fails.
+    /// The way into the SFUs of the call, to ask apart from it: while
+    /// [`Self::events`] is waited for, say.
+    pub fn sfus(&self) -> Sfus {
+        self.sfus.clone()
+    }
+
+    /// How to get into the SFU our own media goes to: see
+    /// [`Sfus::own_sfu`].
     pub async fn own_sfu(&self) -> Result<SfuAccess, Error> {
-        let transport = livekit::select(&self.transports).ok_or(Error::NoSfu)?;
-        let mut refusal = match self.access(transport, self.client.user_id()).await {
-            Ok(access) => return access.ok_or(Error::NoSfu),
-            Err(error) => error,
-        };
-        let asking_again = async {
-            let mut wait = ASK_AGAIN_AFTER;
-            loop {
-                match refusal.kind() {
-                    ErrorKind::Transient => {}
-                    ErrorKind::RateLimited { retry_after_ms } => {
-                        wait = wait.max(Duration::from_millis(retry_after_ms.unwrap_or(0)));
-                    }
-                    _ => return None,
-                }
-                if wait >= ASK_AGAIN_FOR {
-                    return None;
-                }
-                debug!(error = %refusal, ?wait, "no way into our own SFU yet");
-                sleep(wait).await;
-                match self.access(transport, self.client.user_id()).await {
-                    Ok(access) => return Some(access),
-                    Err(error) => refusal = error,
-                }
-                wait *= 2;
-            }
-        };
-        match timeout(asking_again, ASK_AGAIN_FOR).await {
-            Ok(Some(access)) => access.ok_or(Error::NoSfu),
-            Ok(None) | Err(_) => Err(refusal),
-        }
+        self.sfus.own_sfu().await
     }
 
-    /// How to get into the SFU the media of a member comes from. `None` if
-    /// the member does not publish on an SFU that we can get a token for.
-    ///
-    /// Members of one homeserver are usually on the same SFU, which takes
-    /// one connection for all of them: compare the URLs.
-    ///
-    /// If our homeserver has no tokens for that SFU, this shows our OpenID
-    /// token to the token service that the homeserver of the member vouches
-    /// for: see [`livekit::may_show_openid_token`].
-    ///
-    /// This asks once: whether to ask again, and when, is for the
-    /// application, as the call goes on without this member meanwhile.
+    /// How to get into the SFU the media of a member comes from: see
+    /// [`Sfus::sfu_of`].
     pub async fn sfu_of(&self, member: &Member) -> Result<Option<SfuAccess>, Error> {
-        match member.transport() {
-            Some(transport) => self.access(transport, &member.user_id).await,
-            None => Ok(None),
-        }
-    }
-
-    async fn access(
-        &self,
-        transport: &Transport,
-        publisher: &str,
-    ) -> Result<Option<SfuAccess>, Error> {
-        let request = TokenRequest::new(
-            transport,
-            publisher,
-            &self.room_id,
-            &self.wire_slot,
-            self.client.user_id(),
-            self.handle.member_id(),
-        );
-        // The homeserver is the one to ask. Where it does not hand out
-        // tokens, or the member does not say where its SFU is, there may
-        // still be a token service from before homeservers did.
-        let refusal = match request {
-            Some(request) => match self.client.livekit_token(&request).await {
-                Ok(jwt) => {
-                    let url = request.url;
-                    return Ok(Some(SfuAccess { url, jwt }));
-                }
-                Err(error) if error.kind() == ErrorKind::Unsupported => Some(error),
-                Err(error) => return Err(error),
-            },
-            None => None,
-        };
-        let service_url = LivekitTransport::from_transport(transport)
-            .and_then(|livekit| livekit.service_url.map(ToOwned::to_owned));
-        match (service_url, refusal) {
-            (Some(service_url), _) => {
-                if !self.may_show_openid_token(&service_url, publisher).await {
-                    warn!(
-                        %publisher, %service_url,
-                        "not showing our OpenID token to a token service nobody vouches for"
-                    );
-                    return Ok(None);
-                }
-                let (url, jwt) = self
-                    .client
-                    .legacy_livekit_token(&service_url, &self.room_id)
-                    .await?;
-                Ok(Some(SfuAccess { url, jwt }))
-            }
-            (None, Some(refusal)) => Err(refusal),
-            (None, None) => Ok(None),
-        }
-    }
-
-    /// Whether the standalone token service at `service_url`, where
-    /// `publisher` publishes, may see our OpenID token: see
-    /// [`livekit::may_show_openid_token`]. The homeserver of `publisher` is
-    /// asked what it vouches for unless the service is one of ours.
-    async fn may_show_openid_token(&self, service_url: &str, publisher: &str) -> bool {
-        if livekit::may_show_openid_token(service_url, &self.transports, &[]) {
-            return true;
-        }
-        let Some((_, server)) = publisher.split_once(':') else {
-            return false;
-        };
-        let known = lock(&self.vouched).get(server).cloned();
-        let vouched = match known {
-            Some(vouched) => vouched,
-            None => match self.client.well_known_of(server).await {
-                Ok(well_known) => {
-                    let vouched: Vec<String> = livekit::vouched_service_urls(&well_known)
-                        .into_iter()
-                        .map(ToOwned::to_owned)
-                        .collect();
-                    lock(&self.vouched).insert(server.to_owned(), vouched.clone());
-                    vouched
-                }
-                Err(error) => {
-                    debug!(%server, %error, "could not read the well-known of a member's homeserver");
-                    Vec::new()
-                }
-            },
-        };
-        let vouched: Vec<&str> = vouched.iter().map(String::as_str).collect();
-        livekit::may_show_openid_token(service_url, &[], &vouched)
+        self.sfus.sfu_of(member).await
     }
 
     /// Leaves the call, and tells how it ended.
@@ -267,16 +131,6 @@ impl Call {
             Err(_) => Err(call::Error::Aborted),
         }
     }
-}
-
-/// What it takes to connect to the LiveKit room of a call on an SFU.
-#[derive(Clone, Debug)]
-pub struct SfuAccess {
-    /// The WebSocket URL of the SFU.
-    pub url: String,
-    /// The token that lets us in. It does not last: get a new one for each
-    /// connection.
-    pub jwt: String,
 }
 
 /// A membership event as sync delivers it.
@@ -1046,11 +900,14 @@ pub async fn join_with(
     in_room.tell().await;
 
     Ok(Call {
-        client: sdk_client,
-        room_id: room.room_id().to_string(),
-        wire_slot,
-        transports,
-        vouched: Mutex::default(),
+        sfus: Sfus {
+            client: sdk_client,
+            room_id: room.room_id().to_string(),
+            wire_slot,
+            member_id: handle.member_id().to_owned(),
+            transports,
+            vouched: Arc::default(),
+        },
         handle,
         events,
         task: spawn(call),
