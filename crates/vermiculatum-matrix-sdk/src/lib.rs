@@ -68,6 +68,14 @@ impl Runtime for SdkRuntime {
     }
 }
 
+/// How long after a homeserver could not say how to get into our own SFU it
+/// is asked again. Each time after that is twice as long.
+const ASK_AGAIN_AFTER: Duration = Duration::from_millis(500);
+
+/// How long we go on asking. An application may have the user wait for the
+/// answer.
+const ASK_AGAIN_FOR: Duration = Duration::from_secs(8);
+
 /// Why a call ended other than by leaving it.
 pub type CallError = call::Error<Error>;
 
@@ -106,10 +114,42 @@ impl Call {
     }
 
     /// How to get into the SFU our own media goes to.
+    ///
+    /// There is no call without it. So a homeserver that cannot tell just
+    /// then, as while it restarts, is asked again for some seconds before
+    /// this fails.
     pub async fn own_sfu(&self) -> Result<SfuAccess, Error> {
         let transport = livekit::select(&self.transports).ok_or(Error::NoSfu)?;
-        let access = self.access(transport, self.client.user_id()).await?;
-        access.ok_or(Error::NoSfu)
+        let mut refusal = match self.access(transport, self.client.user_id()).await {
+            Ok(access) => return access.ok_or(Error::NoSfu),
+            Err(error) => error,
+        };
+        let asking_again = async {
+            let mut wait = ASK_AGAIN_AFTER;
+            loop {
+                match refusal.kind() {
+                    ErrorKind::Transient => {}
+                    ErrorKind::RateLimited { retry_after_ms } => {
+                        wait = wait.max(Duration::from_millis(retry_after_ms.unwrap_or(0)));
+                    }
+                    _ => return None,
+                }
+                if wait >= ASK_AGAIN_FOR {
+                    return None;
+                }
+                debug!(error = %refusal, ?wait, "no way into our own SFU yet");
+                sleep(wait).await;
+                match self.access(transport, self.client.user_id()).await {
+                    Ok(access) => return Some(access),
+                    Err(error) => refusal = error,
+                }
+                wait *= 2;
+            }
+        };
+        match timeout(asking_again, ASK_AGAIN_FOR).await {
+            Ok(Some(access)) => access.ok_or(Error::NoSfu),
+            Ok(None) | Err(_) => Err(refusal),
+        }
     }
 
     /// How to get into the SFU the media of a member comes from. `None` if
@@ -121,6 +161,9 @@ impl Call {
     /// If our homeserver has no tokens for that SFU, this shows our OpenID
     /// token to the token service that the homeserver of the member vouches
     /// for: see [`livekit::may_show_openid_token`].
+    ///
+    /// This asks once: whether to ask again, and when, is for the
+    /// application, as the call goes on without this member meanwhile.
     pub async fn sfu_of(&self, member: &Member) -> Result<Option<SfuAccess>, Error> {
         match member.transport() {
             Some(transport) => self.access(transport, &member.user_id).await,
