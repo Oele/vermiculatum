@@ -12,7 +12,7 @@ use matrix_sdk::ruma::room_id;
 use serde_json::json;
 use vermiculatum::call::{Config, Event};
 use vermiculatum::upkeep::Status;
-use vermiculatum::{ClientError, ErrorKind, Slot};
+use vermiculatum::{ClientError, ErrorKind, Member, Slot, room_state};
 use vermiculatum_matrix_sdk::{Call, Error, Format, join};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -190,6 +190,48 @@ async fn a_call_goes_on_and_can_be_left_while_its_sfu_is_asked_for() {
     .expect("nothing waits for the token");
     assert!(!asking.is_finished());
     asking.abort();
+}
+
+/// A member whose SFU only their own homeserver can vouch for, which is out
+/// of reach, may be heard later: that is not to be told as a member without
+/// an SFU.
+#[tokio::test]
+async fn a_member_whose_homeserver_is_out_of_reach_may_have_an_sfu_later() {
+    let server = MockServer::start().await;
+    let call = call(&server).await;
+    // The homeserver has no tokens for SFUs, so the token service of the
+    // member it is.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_UNRECOGNIZED", "error": "Unrecognized request",
+        })))
+        .mount(&server)
+        .await;
+    let member = |service_url: &str| Member {
+        event_id: "$bob".to_owned(),
+        // Nothing listens there.
+        user_id: "@bob:127.0.0.1:1".to_owned(),
+        device_id: "PHONE".to_owned(),
+        member_id: "PHONE".to_owned(),
+        created_ts: 0,
+        expires_ts: u64::MAX,
+        transports: vec![
+            serde_json::from_value(json!({
+                "type": "livekit", "livekit_service_url": service_url,
+            }))
+            .unwrap(),
+        ],
+        format: Format::RoomState,
+        event_type: room_state::EVENT_TYPE,
+    };
+    let error = call
+        .sfu_of(&member("https://jwt.example.org"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Transient);
+    // Nobody can vouch for this one, so there is nothing to wait for.
+    let none = call.sfu_of(&member("http://jwt.example.org")).await;
+    assert!(none.unwrap().is_none());
 }
 
 /// Only the call itself keeps us in it.

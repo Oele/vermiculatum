@@ -100,7 +100,12 @@ impl Sfus {
     /// for: see [`livekit::may_show_openid_token`].
     ///
     /// This asks once: whether to ask again, and when, is for the
-    /// application, as the call goes on without this member meanwhile.
+    /// application, as the call goes on without this member meanwhile. It
+    /// is of use where the [kind](ClientError::kind) of the error is
+    /// [`ErrorKind::Transient`] or [`ErrorKind::RateLimited`]. Wait longer
+    /// each time, as some of those do not pass: a homeserver may have
+    /// nothing at all at the address of its well-known, and in a browser
+    /// one that it does not let web pages read looks the same.
     pub async fn sfu_of(&self, member: &Member) -> Result<Option<SfuAccess>, Error> {
         match member.transport() {
             Some(transport) => self.access(transport, &member.user_id).await,
@@ -139,7 +144,7 @@ impl Sfus {
             .and_then(|livekit| livekit.service_url.map(ToOwned::to_owned));
         match (service_url, refusal) {
             (Some(service_url), _) => {
-                if !self.may_show_openid_token(&service_url, publisher).await {
+                if !self.may_show_openid_token(&service_url, publisher).await? {
                     warn!(
                         %publisher, %service_url,
                         "not showing our OpenID token to a token service nobody vouches for"
@@ -161,12 +166,20 @@ impl Sfus {
     /// `publisher` publishes, may see our OpenID token: see
     /// [`livekit::may_show_openid_token`]. The homeserver of `publisher` is
     /// asked what it vouches for unless the service is one of ours.
-    async fn may_show_openid_token(&self, service_url: &str, publisher: &str) -> bool {
+    async fn may_show_openid_token(
+        &self,
+        service_url: &str,
+        publisher: &str,
+    ) -> Result<bool, Error> {
         if livekit::may_show_openid_token(service_url, &self.transports, &[]) {
-            return true;
+            return Ok(true);
+        }
+        // Not even if it is vouched for.
+        if !livekit::may_show_openid_token(service_url, &[], &[service_url]) {
+            return Ok(false);
         }
         let Some((_, server)) = publisher.split_once(':') else {
-            return false;
+            return Ok(false);
         };
         let known = lock(&self.vouched).get(server).cloned();
         let vouched = match known {
@@ -182,11 +195,44 @@ impl Sfus {
                 }
                 Err(error) => {
                     debug!(%server, %error, "could not read the well-known of a member's homeserver");
-                    Vec::new()
+                    return vouches_for_nothing(error).map(|()| false);
                 }
             },
         };
         let vouched: Vec<&str> = vouched.iter().map(String::as_str).collect();
-        livekit::may_show_openid_token(service_url, &[], &vouched)
+        Ok(livekit::may_show_openid_token(service_url, &[], &vouched))
+    }
+}
+
+/// Whether a homeserver whose well-known could not be read has none that
+/// vouches for anything, rather than one that may be read later: then the
+/// error is handed back.
+fn vouches_for_nothing(error: Error) -> Result<(), Error> {
+    match error.kind() {
+        ErrorKind::Transient | ErrorKind::RateLimited { .. } => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::reqwest::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn a_well_known_that_is_not_there_is_not_one_to_ask_for_again() {
+        let refused = |status| Error::Refused {
+            status,
+            errcode: String::new(),
+            message: String::new(),
+            retry_after_ms: None,
+        };
+        let not_json = serde_json::from_str::<serde_json::Value>("<html>").unwrap_err();
+        assert!(vouches_for_nothing(refused(StatusCode::NOT_FOUND)).is_ok());
+        assert!(vouches_for_nothing(refused(StatusCode::FORBIDDEN)).is_ok());
+        assert!(vouches_for_nothing(not_json.into()).is_ok());
+        assert!(vouches_for_nothing(refused(StatusCode::BAD_GATEWAY)).is_err());
+        assert!(vouches_for_nothing(refused(StatusCode::TOO_MANY_REQUESTS)).is_err());
     }
 }
