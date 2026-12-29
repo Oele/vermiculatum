@@ -149,7 +149,8 @@ impl Sfus {
             (Some(service_url), _) => {
                 if !self.may_show_openid_token(&service_url, publisher).await? {
                     warn!(
-                        %publisher, %service_url,
+                        ?publisher,
+                        ?service_url,
                         "not showing our OpenID token to a token service nobody vouches for"
                     );
                     return Ok(None);
@@ -197,7 +198,7 @@ impl Sfus {
                     vouched
                 }
                 Err(error) => {
-                    debug!(%server, %error, "could not read the well-known of a member's homeserver");
+                    debug!(?server, %error, "could not read the well-known of a member's homeserver");
                     return vouches_for_nothing(error).map(|()| false);
                 }
             },

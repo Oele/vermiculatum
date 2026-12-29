@@ -776,7 +776,7 @@ impl MatrixClient for SdkClient {
             if device.is_none() {
                 // Maybe we have just not heard of it yet.
                 if let Err(error) = encryption.request_user_identity(user_id).await {
-                    debug!(%error, %user_id, "could not ask for the devices of a member");
+                    debug!(%error, ?user_id, "could not ask for the devices of a member");
                 }
                 device = encryption.get_device(user_id, device_id).await?;
             }
@@ -875,12 +875,34 @@ async fn read_answer(response: reqwest::Response, limit: usize) -> Result<Value,
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     Err(Error::Refused {
         status,
-        errcode: body["errcode"].as_str().unwrap_or_default().to_owned(),
-        message: body["error"].as_str().unwrap_or_default().to_owned(),
+        errcode: in_one_line(&body["errcode"]),
+        message: in_one_line(&body["error"]),
         retry_after_ms: retry_after_s
             .map(|seconds| seconds.saturating_mul(1000))
             .or_else(|| body["retry_after_ms"].as_u64()),
     })
+}
+
+/// The most that is kept of what a server says about a refusal.
+const MAX_WORDS_OF_SERVER: usize = 300;
+
+/// What a server says about a refusal, short and in one line, the way an
+/// application can show or log it.
+fn in_one_line(words: &Value) -> String {
+    let words = words.as_str().unwrap_or_default();
+    let mut line: String = words
+        .chars()
+        .take(MAX_WORDS_OF_SERVER)
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    if words.chars().nth(MAX_WORDS_OF_SERVER).is_some() {
+        line.push('…');
+    }
+    line
 }
 
 /// Percent-encodes a path segment.
@@ -1043,6 +1065,42 @@ mod tests {
         assert!(fits.unwrap().is_string());
         let error = read_of_stranger(of_size(MAX_ANSWER_OF_STRANGER + 1)).await;
         assert_eq!(error.unwrap_err().kind(), ErrorKind::Permanent);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_told_in_one_short_line() {
+        let refused = |errcode: &str, error: &str| {
+            wiremock::ResponseTemplate::new(403)
+                .set_body_json(json!({ "errcode": errcode, "error": error }))
+        };
+        for (errcode, error, told) in [
+            (
+                "M_FORBIDDEN",
+                "Not for you: één",
+                "M_FORBIDDEN Not for you: één",
+            ),
+            (
+                "M_X\nand",
+                "no\r\nmore\u{2028}of\u{1b}this",
+                "M_X and no  more of this",
+            ),
+            (
+                "",
+                &"é".repeat(MAX_WORDS_OF_SERVER),
+                &format!(" {}", "é".repeat(MAX_WORDS_OF_SERVER)),
+            ),
+            (
+                "",
+                &"é".repeat(MAX_WORDS_OF_SERVER + 1),
+                &format!(" {}…", "é".repeat(MAX_WORDS_OF_SERVER)),
+            ),
+        ] {
+            let read = read_of_stranger(refused(errcode, error)).await;
+            assert_eq!(
+                read.unwrap_err().to_string(),
+                format!("the homeserver answered 403 Forbidden: {told}")
+            );
+        }
     }
 
     #[tokio::test]

@@ -755,7 +755,7 @@ fn take_key(
     };
     if !accept_from.takes(&info.verification_state) {
         let state = &info.verification_state;
-        warn!(sender = %event.sender, ?state, "not taking a media key");
+        warn!(sender = ?event.sender, ?state, "not taking a media key");
         return;
     }
     let device = info.sender_device.as_ref().map(|device| device.as_str());
