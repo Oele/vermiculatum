@@ -830,10 +830,23 @@ async fn answer(response: reqwest::Response) -> Result<Value, Error> {
 /// more than a well-known or a token takes.
 const MAX_ANSWER_OF_STRANGER: usize = 256 * 1024;
 
+/// The longest that such a server can have us wait before it is asked
+/// again. An application may have one timer for all members, or one that
+/// does not take any number.
+const MAX_WAIT_FOR_STRANGER_MS: u64 = 5 * 60 * 1000;
+
 /// The same for a server that a member of the call picked, which may be out
 /// to fill our memory. What counts is the size unpacked.
 async fn answer_of_stranger(response: reqwest::Response) -> Result<Value, Error> {
-    read_answer(response, MAX_ANSWER_OF_STRANGER).await
+    let mut answer = read_answer(response, MAX_ANSWER_OF_STRANGER).await;
+    if let Err(Error::Refused {
+        retry_after_ms: Some(wait_ms),
+        ..
+    }) = &mut answer
+    {
+        *wait_ms = (*wait_ms).min(MAX_WAIT_FOR_STRANGER_MS);
+    }
+    answer
 }
 
 async fn read_answer(response: reqwest::Response, limit: usize) -> Result<Value, Error> {
@@ -1003,8 +1016,8 @@ mod tests {
         assert_eq!(kind(403, "M_FORBIDDEN"), ErrorKind::Permanent);
     }
 
-    /// What we make of this answer from a server that is not our homeserver.
-    async fn read_of_stranger(response: wiremock::ResponseTemplate) -> Result<Value, Error> {
+    /// This answer, as it comes in from a server.
+    async fn received(response: wiremock::ResponseTemplate) -> reqwest::Response {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(response)
@@ -1012,7 +1025,12 @@ mod tests {
             .await;
         let client = Client::new(server.uri().parse().unwrap()).await.unwrap();
         let request = client.http_client().raw().get(server.uri());
-        answer_of_stranger(request.send().await.unwrap()).await
+        request.send().await.unwrap()
+    }
+
+    /// What we make of this answer from a server that is not our homeserver.
+    async fn read_of_stranger(response: wiremock::ResponseTemplate) -> Result<Value, Error> {
+        answer_of_stranger(received(response).await).await
     }
 
     #[tokio::test]
@@ -1032,12 +1050,36 @@ mod tests {
         let response = wiremock::ResponseTemplate::new(429)
             .insert_header("retry-after", u64::MAX.to_string())
             .set_body_json(json!({}));
+        let read = answer(received(response).await).await;
         assert_eq!(
-            read_of_stranger(response).await.unwrap_err().kind(),
+            read.unwrap_err().kind(),
             ErrorKind::RateLimited {
                 retry_after_ms: Some(u64::MAX)
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_stranger_has_us_wait_for_some_minutes_at_most() {
+        let refused = || wiremock::ResponseTemplate::new(429).set_body_json(json!({}));
+        let in_body = |wait_ms: u64| {
+            wiremock::ResponseTemplate::new(429).set_body_json(json!({ "retry_after_ms": wait_ms }))
+        };
+        for (response, retry_after_ms) in [
+            (refused(), None),
+            (refused().insert_header("retry-after", "20"), Some(20_000)),
+            (
+                refused().insert_header("retry-after", "86400"),
+                Some(MAX_WAIT_FOR_STRANGER_MS),
+            ),
+            (in_body(7), Some(7)),
+            (in_body(u64::MAX), Some(MAX_WAIT_FOR_STRANGER_MS)),
+        ] {
+            assert_eq!(
+                read_of_stranger(response).await.unwrap_err().kind(),
+                ErrorKind::RateLimited { retry_after_ms }
+            );
+        }
     }
 
     #[tokio::test]

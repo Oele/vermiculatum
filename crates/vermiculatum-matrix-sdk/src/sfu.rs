@@ -105,7 +105,10 @@ impl Sfus {
     /// [`ErrorKind::Transient`] or [`ErrorKind::RateLimited`]. Wait longer
     /// each time, as some of those do not pass: a homeserver may have
     /// nothing at all at the address of its well-known, and in a browser
-    /// one that it does not let web pages read looks the same.
+    /// one that it does not let web pages read looks the same. The wait
+    /// that comes with [`ErrorKind::RateLimited`] may be the wish of a
+    /// server that this member picked, which has five minutes at most: do
+    /// not have the other members wait for it.
     pub async fn sfu_of(&self, member: &Member) -> Result<Option<SfuAccess>, Error> {
         match member.transport() {
             Some(transport) => self.access(transport, &member.user_id).await,
