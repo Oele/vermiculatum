@@ -886,6 +886,17 @@ async fn read_answer(response: reqwest::Response, limit: usize) -> Result<Value,
 /// The most that is kept of what a server says about a refusal.
 const MAX_WORDS_OF_SERVER: usize = 300;
 
+/// Whether a character neither ends a line nor turns the direction of
+/// reading around.
+fn stays_in_line(c: char) -> bool {
+    let line_or_paragraph_end = matches!(c, '\u{2028}' | '\u{2029}');
+    let turns_reading = matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    );
+    !(c.is_control() || line_or_paragraph_end || turns_reading)
+}
+
 /// What a server says about a refusal, short and in one line, the way an
 /// application can show or log it.
 fn in_one_line(words: &Value) -> String {
@@ -893,11 +904,7 @@ fn in_one_line(words: &Value) -> String {
     let mut line: String = words
         .chars()
         .take(MAX_WORDS_OF_SERVER)
-        .map(|c| match c {
-            '\u{2028}' | '\u{2029}' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
+        .map(|c| if stays_in_line(c) { c } else { ' ' })
         .collect();
     if words.chars().nth(MAX_WORDS_OF_SERVER).is_some() {
         line.push('…');
@@ -1083,6 +1090,11 @@ mod tests {
                 "M_X\nand",
                 "no\r\nmore\u{2028}of\u{1b}this",
                 "M_X and no  more of this",
+            ),
+            (
+                "",
+                "a\u{61c}b\u{200e}c\u{202e}d\u{2066}e\u{2069}f \u{645}\u{6cc}\u{200c}\u{62e}",
+                " a b c d e f \u{645}\u{6cc}\u{200c}\u{62e}",
             ),
             (
                 "",
